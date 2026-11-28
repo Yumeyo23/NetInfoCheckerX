@@ -22,6 +22,7 @@ namespace NetInfoCheckerX
             => IniFileHelper.GetPrivateProfileString(section, key, defaultValue, buffer, size, filePath);
         private string IniPath => Path.Combine(Application.StartupPath, "NetInfoCheckerX.ini");
         private const string IniSection = "DNSSelect";
+        private const string SystemDefaultNic = "系统默认 (兼容模式)";
 
         private void SaveSettings()
         {
@@ -142,7 +143,8 @@ namespace NetInfoCheckerX
             CloudControl.LoadDNSServers(comboServer3);
             CloudControl.LoadDNSServers(comboServer4);
 
-            Task.Run(() => DNSSelectLoadALL());
+            DNSSelectLoadALL();
+            comboLocalEnd.SelectedItem = SystemDefaultNic;
             CloudControl.UsedTimesCounter("DNS真选");
             LoadSettings();
         }
@@ -151,7 +153,7 @@ namespace NetInfoCheckerX
         private void EnsureSelectedNICValid()
         {
             string selectedText = comboLocalEnd.Text;
-            if (string.IsNullOrEmpty(selectedText)) return;
+            if (string.IsNullOrEmpty(selectedText) || selectedText == SystemDefaultNic) return;
             if (selectedText.Contains("Any") || selectedText.StartsWith("0.0.0.0") || selectedText.StartsWith("::")) return;
 
             comboLocalEnd.Text = "0.0.0.0 (Any)";
@@ -175,6 +177,7 @@ namespace NetInfoCheckerX
             comboLocalEnd.Items.Clear();
             comboLocalEnd.Items.Add("0.0.0.0 (Any)");
             comboLocalEnd.Items.Add(":: (IPv6 Any)");
+            comboLocalEnd.Items.Add(SystemDefaultNic);
             if (comboLocalEnd.Items.Count > 0) comboLocalEnd.SelectedIndex = 0;
             lblExeName.Text = Global.exeName + " " + Global.Version;
             DrawLatencyLegend(richServer4);
@@ -236,7 +239,7 @@ namespace NetInfoCheckerX
                     {
                         for (int i = 0; i < comboLocalEnd.Items.Count; i++)
                         {
-                            if (comboLocalEnd.Items[i].ToString().StartsWith(realIp))
+                            if (comboLocalEnd.Items[i].ToString().Split(' ')[0] == realIp)
                             {
                                 comboLocalEnd.SelectedIndex = i;
                                 finalIp = realIp;
@@ -244,6 +247,13 @@ namespace NetInfoCheckerX
                             }
                         }
                     }
+                }
+
+                IPAddress bindAddress = null;
+                if (selectedIpInfo != SystemDefaultNic && !IPAddress.TryParse(finalIp, out bindAddress))
+                {
+                    MessageBox.Show("请选择有效的网卡地址或系统默认（兼容模式）。");
+                    return;
                 }
 
                 isTesting = true;
@@ -254,6 +264,7 @@ namespace NetInfoCheckerX
                     : "DNS真选测速 ✧ NICX (300)";
                 CloudControl.ApplyDevTitle(this);
                 cts = new CancellationTokenSource();
+                CancellationToken token = cts.Token;
                 remainingSeconds = Global.isUnlimitedTime ? 0 : 300;
                 richServer1.Text = String.Empty;
                 richServer2.Text = String.Empty;
@@ -262,7 +273,7 @@ namespace NetInfoCheckerX
                 timer1.Start();
                 for (int i = 1; i <= 4; i++)
                 {
-                    if (cts.Token.IsCancellationRequested) break;
+                    if (token.IsCancellationRequested) break;
 
                     ComboBox cb = (ComboBox)this.Controls.Find("comboServer" + i, true)[0];
                     RadioButton rbDoh = (RadioButton)this.Controls.Find("radioDOH" + i, true)[0];
@@ -277,8 +288,8 @@ namespace NetInfoCheckerX
 
                         _ = Task.Run(async () =>
                         {
-                            await StartTestLoop(index, serverAddr, isDohMode, tld, finalIp, timeout);
-                        }, cts.Token);
+                            await StartTestLoop(index, serverAddr, isDohMode, tld, bindAddress, timeout, token);
+                        }, token);
                     }
 
                     await Task.Delay(250);
@@ -291,48 +302,56 @@ namespace NetInfoCheckerX
         }
 
         //DNS方法
-        private async Task<(long elapsed, TestResultStatus status)> UdpDnsTest(string server, string domain, string localIp, int timeout)
+        private async Task<(long elapsed, TestResultStatus status)> UdpDnsTest(string server,
+            string domain, IPAddress bindAddress, int timeout, CancellationToken token)
         {
-            if (cts.Token.IsCancellationRequested) return (-1, TestResultStatus.NetworkError);
+            if (token.IsCancellationRequested) return (-1, TestResultStatus.NetworkError);
 
+            AddressFamily? family = bindAddress?.AddressFamily;
+            IPAddress serverAddr;
             if (server == "系统默认")
             {
-                var dnsAddr = NicHelper.GetFirstSystemDns(AddressFamily.InterNetwork);
-                if (dnsAddr == null) return (-1, TestResultStatus.NetworkError);
-                server = dnsAddr.ToString();
+                serverAddr = NicHelper.GetFirstSystemDns(family ?? AddressFamily.InterNetwork);
+                if (serverAddr == null && !family.HasValue)
+                    serverAddr = NicHelper.GetFirstSystemDns(AddressFamily.InterNetworkV6);
             }
-
-            IPAddress serverAddr;
-            if (!IPAddress.TryParse(server, out serverAddr))
+            else if (!IPAddress.TryParse(server, out serverAddr))
             {
                 try
                 {
                     var hosts = await Dns.GetHostAddressesAsync(server);
-                    serverAddr = hosts[0];
+                    serverAddr = Array.Find(hosts, host => !family.HasValue || host.AddressFamily == family.Value);
                 }
                 catch { return (-1, TestResultStatus.NetworkError); }
             }
+            if (serverAddr == null || (family.HasValue && serverAddr.AddressFamily != family.Value) ||
+                token.IsCancellationRequested)
+                return (-1, TestResultStatus.NetworkError);
+
             IPEndPoint remoteEP = new IPEndPoint(serverAddr, 53);
             Stopwatch sw = new Stopwatch();
             using (Socket socket = new Socket(remoteEP.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
             {
                 try
                 {
-                    socket.Bind(new IPEndPoint(IPAddress.Parse(localIp), 0));
+                    if (bindAddress != null)
+                        socket.Bind(new IPEndPoint(bindAddress, 0));
+                    // 兼容模式由系统根据目标地址选择网卡和源地址。
+                    socket.Connect(remoteEP);
                     socket.ReceiveTimeout = timeout;
                     byte[] request = BuildDnsQueryPacket(domain);
 
                     sw.Start();
-                    socket.SendTo(request, remoteEP);
+                    socket.Send(request);
                     byte[] response = new byte[512];
-                    EndPoint senderRemote = new IPEndPoint(remoteEP.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
 
                     // 注意：Socket.ReceiveFrom 是同步阻塞的，它不直接支持 Token
                     // 但我们可以通过 catch 块和后续检查来拦截
-                    socket.ReceiveFrom(response, ref senderRemote);
+                    int responseLength = socket.Receive(response);
                     sw.Stop();
 
-                    if (cts.Token.IsCancellationRequested) return (-1, TestResultStatus.NetworkError);
+                    if (token.IsCancellationRequested || responseLength < 12)
+                        return (-1, TestResultStatus.NetworkError);
 
                     int rcode = response[3] & 0x0F;
                     return rcode == 0 ? (sw.ElapsedMilliseconds, TestResultStatus.Success) : (sw.ElapsedMilliseconds, TestResultStatus.LogicError);
@@ -364,10 +383,11 @@ namespace NetInfoCheckerX
         }
 
         //DOH测试方法
-        private async Task<(long elapsed, TestResultStatus status)> DohDnsTest(string baseUrl, string domain, int timeout)
+        private async Task<(long elapsed, TestResultStatus status)> DohDnsTest(string baseUrl,
+            string domain, int timeout, CancellationToken token)
         {
             // 点了停止直接返回失败，不再发起新请求
-            if (cts.Token.IsCancellationRequested) return (-1, TestResultStatus.NetworkError);
+            if (token.IsCancellationRequested) return (-1, TestResultStatus.NetworkError);
 
             string fullUrl = baseUrl;
             if (!fullUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)) fullUrl = "https://" + fullUrl;
@@ -379,7 +399,7 @@ namespace NetInfoCheckerX
             {
                 // 关键：将外部的 cts.Token 与超时的 timeoutCts 合并
                 using (var timeoutCts = new CancellationTokenSource(timeout))
-                using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, timeoutCts.Token))
+                using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token, timeoutCts.Token))
                 {
                     sw.Start();
                     // 这里传入 linkedCts.Token，点击停止时会立刻触发 TaskCanceledException
@@ -387,7 +407,7 @@ namespace NetInfoCheckerX
                     sw.Stop();
 
                     // 如果等待期间停止，即使拿到了结果也不要了
-                    if (cts.Token.IsCancellationRequested) return (-1, TestResultStatus.NetworkError);
+                    if (token.IsCancellationRequested) return (-1, TestResultStatus.NetworkError);
 
                     if (string.IsNullOrEmpty(result) || sw.ElapsedMilliseconds >= timeout - 10)
                         return (-1, TestResultStatus.NetworkError);
@@ -445,12 +465,13 @@ namespace NetInfoCheckerX
         }
 
         //循环测试方法
-        private async Task StartTestLoop(int index, string server, bool isDoh, string tld, string localIp, int timeout)
+        private async Task StartTestLoop(int index, string server, bool isDoh, string tld,
+            IPAddress bindAddress, int timeout, CancellationToken token)
         {
             RichTextBox targetRtb = (RichTextBox)this.Controls.Find("richServer" + index, true)[0];
             //Random rnd = new Random();
 
-            while (!cts.Token.IsCancellationRequested)
+            while (!token.IsCancellationRequested)
             {
                 // 💡 使用类级别的 globalRnd
                 string fullDomain = $"{GenerateRandomString(globalRnd.Next(4, 32), globalRnd)}.{tld}";
@@ -461,20 +482,20 @@ namespace NetInfoCheckerX
 
                 if (isDoh)
                 {
-                    (elapsed, status) = await DohDnsTest(server, fullDomain, timeout);
+                    (elapsed, status) = await DohDnsTest(server, fullDomain, timeout, token);
                 }
                 else
                 {
-                    (elapsed, status) = await UdpDnsTest(server, fullDomain, localIp, timeout);
+                    (elapsed, status) = await UdpDnsTest(server, fullDomain, bindAddress, timeout, token);
                 }
 
                 //如果已经停止了，直接退出循环，不再更新 UI
-                if (cts.Token.IsCancellationRequested) break;
+                if (token.IsCancellationRequested) break;
 
                 string textToShow = (status == TestResultStatus.NetworkError) ? "失败" : elapsed.ToString();
                 AppendResult(targetRtb, textToShow, elapsed, status);
 
-                try { await Task.Delay(1000, cts.Token); } catch { break; }
+                try { await Task.Delay(1000, token); } catch { break; }
             }
         }
 
@@ -656,6 +677,11 @@ namespace NetInfoCheckerX
                 this.Close();
                 this.Dispose();
             }
+        }
+
+        private void lblTLD_DoubleClick(object sender, EventArgs e)
+        {
+            ComboItemPicker.SelectItem(comboTLD, "根域名");
         }
     }
 }
