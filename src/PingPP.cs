@@ -2320,6 +2320,11 @@ namespace NetInfoCheckerX
             return false;
         }
 
+        private void lblTarget_DoubleClick(object sender, EventArgs e)
+        {
+            ComboItemPicker.SelectItem(comboTarget, "Ping测试目标");
+        }
+
         private Color GetTimestampColor()
         {
             if (GetPingFrequency() <= 1)
