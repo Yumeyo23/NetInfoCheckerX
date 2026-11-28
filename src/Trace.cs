@@ -4504,5 +4504,12 @@ namespace NetInfoCheckerX
             }
             UpdateWDFUI();
         }
+
+
+        private void lblTarget_DoubleClick(object sender, EventArgs e)
+        {
+
+            ComboItemPicker.SelectItem(comboTargetIP, "Trace测试目标");
+        }
     }
 }
