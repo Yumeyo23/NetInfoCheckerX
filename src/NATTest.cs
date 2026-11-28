@@ -206,7 +206,7 @@ namespace NetInfoCheckerX
                         btn.BackColor = btnDarkBack;
                         btn.FlatStyle = FlatStyle.Flat;
                         btn.FlatAppearance.BorderColor = Color.DimGray; // 给个暗色边框
-                        btn.FlatAppearance.MouseOverBackColor = Global.Yumeyo;
+                        btn.FlatAppearance.MouseOverBackColor = Global.Yumeyo2;
                     }
                 }
             }
@@ -3148,6 +3148,14 @@ namespace NetInfoCheckerX
             else
             {
                 checkSelectIP.Text = "选服模式(UDP): 手动(?)";
+            }
+        }
+
+        private void comboServer_MouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right)
+            {
+                ComboItemPicker.SelectItem(comboServer, "NAT测试服务器");
             }
         }
     }
