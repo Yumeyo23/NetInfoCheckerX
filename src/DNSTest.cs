@@ -703,5 +703,10 @@ namespace NetInfoCheckerX
         {
             lblVersion.Text = Global.exeName + " " + Global.Version + " | " + Others.GetCurrentTime();
         }
+
+        private void label1_DoubleClick(object sender, EventArgs e)
+        {
+            ComboItemPicker.SelectItem(combo1, "欲解析的域名");
+        }
     }
 }
