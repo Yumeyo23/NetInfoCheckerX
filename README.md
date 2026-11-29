@@ -98,6 +98,7 @@ Next Generation of [NetInfoChecker](https://github.com/Yumeyo23/NetInfoChecker) 
 | [Open.NAT](https://www.nuget.org/packages/Open.NAT/2.1.0) | MIT | UPnP 控制台，NuGet 包直接使用，未修改 |
 | [EmbedIO](https://www.nuget.org/packages/EmbedIO) | MIT | LibreSpeed 服务端，NuGet 包直接使用，未修改 |
 | [ScottPlot.WinForms](https://www.nuget.org/packages/ScottPlot.WinForms) | MIT | Ping 统计图绘制，NuGet 包直接使用，未修改。 |
+| [QRCoder](https://www.nuget.org/packages/QRCoder/)  | MIT | 程序部分功能生成二维码 |
 | [IP2Region.Net](https://www.nuget.org/packages/IP2Region.Net/) | Apache-2.0 | 程序内置 IP 地理位置数据库读取功能，用于主窗口、手动查询 IP 和 Trace+；NuGet 包直接使用，未修改   |
 | [MaxMind.DB](https://www.nuget.org/packages/MaxMind.DB) | Apache-2.0 | IP 地理位置数据库读取功能，用于主窗口、手动查询 IP 和 Trace+；NuGet 包直接使用，未修改。|
 | [DnsClient](https://www.nuget.org/packages/DnsClient/) | Apache-2.0 | DNS 劫持测试，NuGet 包直接使用，未修改 |
