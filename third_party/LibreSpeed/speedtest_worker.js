@@ -1,5 +1,8 @@
 /*
 	LibreSpeed - Worker (修改版)
+	Based on LibreSpeed v6.3.1 by Federico Dossena and contributors
+	https://github.com/librespeed/speedtest/
+	GNU LGPLv3 License
 	- 尊重显式兼容性设置，并对并发/时长参数做边界校验
 	- 回传配置与已创建的并发流数量，便于界面核对档位是否生效
 */
@@ -54,8 +57,8 @@ let settings = {
 	xhr_multistreamDelay: 300,
 	xhr_ignoreErrors: 1,
 	xhr_dlUseBlob: false,
-	xhr_ul_blob_megabytes: 20,
-	xhr_ulStrictConcurrency: false,
+	xhr_dlStream: false,
+	xhr_ul_blob_megabytes: 16,
 	garbagePhp_chunkSize: 2,
 	enable_quirks: true,
 	ping_allowPerformanceApi: true,
@@ -70,6 +73,8 @@ let settings = {
 let xhr = null;
 let interval = null;
 let test_pointer = 0;
+const retryDelay = 750;
+const transferIdleTimeout = 30000;
 let streamMetrics = {
 	dlConfigured: 0,
 	ulConfigured: 0,
@@ -160,25 +165,21 @@ this.addEventListener("message", function(e) {
 				if (/PlayStation 4.(\d+\.\d+)/i.test(ua)) {
 					settings.forceIE11Workaround = true;
 				}
-				if (/^((?!chrome|android|crios|fxios).)*safari/i.test(ua)) {
-					settings.forceIE11Workaround = true;
-				}
 			} else {
 				// 用户已经指定，保持原值，不再覆盖
 				tverb("forceIE11Workaround 由用户设置为 " + settings.forceIE11Workaround);
 			}
-			if (/Chrome.(\d+)/i.test(ua) && /Android|iPhone|iPad|iPod|Windows Phone/i.test(ua)) {
+			if (typeof s.xhr_ul_blob_megabytes === "undefined" && /Chrome.(\d+)/i.test(ua) && /Android|iPhone|iPad|iPod|Windows Phone/i.test(ua)) {
 				settings.xhr_ul_blob_megabytes = 4;
 			}
 			if (typeof s.telemetry_level !== "undefined") settings.telemetry_level = s.telemetry_level === "basic" ? 1 : s.telemetry_level === "full" ? 2 : s.telemetry_level === "debug" ? 3 : 0;
-			settings.xhr_dlMultistream = clampInteger(settings.xhr_dlMultistream, 1, 64, 6);
-			settings.xhr_ulMultistream = clampInteger(settings.xhr_ulMultistream, 1, 64, 3);
+			settings.xhr_dlMultistream = clampInteger(settings.xhr_dlMultistream, 1, 16, 6);
+			settings.xhr_ulMultistream = clampInteger(settings.xhr_ulMultistream, 1, 16, 3);
 			settings.xhr_multistreamDelay = clampInteger(settings.xhr_multistreamDelay, 0, 2000, 300);
-			settings.time_dl_max = clampInteger(settings.time_dl_max, 1, 60, 15);
-			settings.time_ul_max = clampInteger(settings.time_ul_max, 1, 60, 15);
-			settings.xhr_ul_blob_megabytes = clampInteger(settings.xhr_ul_blob_megabytes, 1, 100, 20);
-			settings.garbagePhp_chunkSize = clampInteger(settings.garbagePhp_chunkSize, 1, 4, 2);
-			if ([1, 2, 4].indexOf(settings.garbagePhp_chunkSize) < 0) settings.garbagePhp_chunkSize = 2;
+			settings.time_dl_max = clampInteger(settings.time_dl_max, 0, 60, 6);
+			settings.time_ul_max = clampInteger(settings.time_ul_max, 0, 60, 6);
+			settings.xhr_ul_blob_megabytes = clampInteger(settings.xhr_ul_blob_megabytes, 1, 32, 16);
+			settings.garbagePhp_chunkSize = clampInteger(settings.garbagePhp_chunkSize, 1, 8, 2);
 			streamMetrics.dlConfigured = settings.xhr_dlMultistream;
 			streamMetrics.ulConfigured = settings.xhr_ulMultistream;
 			streamMetrics.dlStarted = 0;
@@ -246,29 +247,21 @@ this.addEventListener("message", function(e) {
 	if (params[0] === "abort") {
 		if (testState >= 4) return;
 		tlog("manually aborted");
-		clearRequests();
-		runNextTest = null;
-		if (interval) clearInterval(interval);
-		if (settings.telemetry_level > 1) sendTelemetry(function() {});
 		testState = 5;
-		dlStatus = "";
-		ulStatus = "";
-		pingStatus = "";
-		jitterStatus = "";
-		clientIp = "";
-		dlProgress = 0;
-		ulProgress = 0;
-		pingProgress = 0;
+		clearRequests();
+		if (interval) clearInterval(interval);
 	}
 });
 
 function clearRequests() {
 	tverb("stopping pending XHRs");
 	if (xhr) {
+		if (!Array.isArray(xhr)) xhr = [xhr];
 		for (let i = 0; i < xhr.length; i++) {
 			try { xhr[i].onprogress = null; } catch(e) {}
 			try { xhr[i].onload = null; } catch(e) {}
 			try { xhr[i].onerror = null; } catch(e) {}
+			try { xhr[i].ontimeout = null; } catch(e) {}
 			try { xhr[i].upload.onprogress = null; } catch(e) {}
 			try { xhr[i].upload.onload = null; } catch(e) {}
 			try { xhr[i].upload.onerror = null; } catch(e) {}
@@ -289,6 +282,7 @@ function getIp(done) {
 	ipCalled = true;
 	let startT = new Date().getTime();
 	xhr = new XMLHttpRequest();
+	xhr.timeout = 10000;
 	xhr.onload = function() {
 		tlog("IP: " + xhr.responseText + ", took " + (new Date().getTime() - startT) + "ms");
 		try {
@@ -301,7 +295,7 @@ function getIp(done) {
 		}
 		done();
 	};
-	xhr.onerror = function() {
+	xhr.onerror = xhr.ontimeout = function() {
 		tlog("getIp failed, took " + (new Date().getTime() - startT) + "ms");
 		done();
 	};
@@ -314,6 +308,11 @@ function dlTest(done) {
 	tverb("dlTest");
 	if (dlCalled) return;
 	dlCalled = true;
+	const unlimited = settings.time_dl_max === 0;
+	const useStreaming = settings.xhr_dlStream && typeof fetch === "function" &&
+		typeof AbortController === "function" && typeof ReadableStream === "function" &&
+		typeof Response === "function" && "body" in Response.prototype;
+	let lastDataAt = performance.now();
 	let totLoaded = 0.0, startT = new Date().getTime(), bonusT = 0, graceTimeDone = false, failed = false;
 	let startedStreams = [];
 	xhr = [];
@@ -325,9 +324,9 @@ function dlTest(done) {
 				streamMetrics.dlStarted++;
 			}
 			tverb("dl test stream started " + i + " " + delay);
-			let prevLoaded = 0;
-			let x = new XMLHttpRequest();
-			xhr[i] = x;
+			const url = settings.url_dl + url_sep(settings.url_dl) +
+				(settings.mpot ? "cors=true&" : "") + "r=" + Math.random() +
+				"&ckSize=" + settings.garbagePhp_chunkSize;
 			let requestFinished = false;
 			const finishRequest = function() {
 				if (requestFinished) return;
@@ -338,34 +337,67 @@ function dlTest(done) {
 			if (streamMetrics.dlRequestsInFlight > streamMetrics.dlPeakRequestsInFlight) {
 				streamMetrics.dlPeakRequestsInFlight = streamMetrics.dlRequestsInFlight;
 			}
-			xhr[i].onprogress = function(event) {
+			const recordBytes = function(count) {
+				if (count <= 0) return;
+				totLoaded += count;
+				lastDataAt = performance.now();
+			};
+			const finishStream = function(success) {
+				if (testState !== 1 || requestFinished) return;
+				finishRequest();
+				delete xhr[i];
+				if (success) testStream(i, 0);
+				else if (settings.xhr_ignoreErrors === 0) failed = true;
+				else if (settings.xhr_ignoreErrors === 1) testStream(i, retryDelay);
+			};
+
+			if (useStreaming) {
+				const controller = new AbortController();
+				xhr[i] = controller;
+				fetch(url + "&stream=1", { signal: controller.signal }).then(async function(response) {
+					if (!response.ok || !response.body) throw new Error("Download stream unavailable");
+					const reader = response.body.getReader();
+					try {
+						while (testState === 1) {
+							const chunk = await reader.read();
+							if (chunk.done || testState !== 1) break;
+							recordBytes(chunk.value.byteLength);
+						}
+					} finally {
+						reader.releaseLock();
+					}
+					finishStream(true);
+				}).catch(function() {
+					controller.abort();
+					finishStream(false);
+				});
+				return;
+			}
+
+			let prevLoaded = 0;
+			const x = new XMLHttpRequest();
+			xhr[i] = x;
+			x.onprogress = function(event) {
 				tverb("dl stream progress event " + i + " " + event.loaded);
-				if (testState !== 1) { try { x.abort(); } catch(e) {} }
+				if (testState !== 1 || x.status < 200 || x.status >= 300) return;
 				const loadDiff = event.loaded <= 0 ? 0 : event.loaded - prevLoaded;
 				if (isNaN(loadDiff) || !isFinite(loadDiff) || loadDiff < 0) return;
-				totLoaded += loadDiff;
+				recordBytes(loadDiff);
 				prevLoaded = event.loaded;
 			};
-			xhr[i].onload = function() {
-				tverb("dl stream finished " + i);
-				finishRequest();
-				try { x.abort(); } catch(e) {}
-				testStream(i, 0);
+			x.onload = function(event) {
+				const success = x.status >= 200 && x.status < 300;
+				if (success) recordBytes(event.loaded - prevLoaded);
+				finishStream(success);
 			};
-			xhr[i].onerror = function() {
-				tverb("dl stream failed " + i);
-				finishRequest();
-				if (settings.xhr_ignoreErrors === 0) failed = true;
-				try { x.abort(); } catch(e) {}
-				if (xhr[i] === x) delete xhr[i];
-				if (settings.xhr_ignoreErrors === 1) testStream(i, 0);
+			x.onerror = function() {
+				finishStream(false);
 			};
+			x.open("GET", url, true);
 			try {
-				if (settings.xhr_dlUseBlob) xhr[i].responseType = "blob";
-				else xhr[i].responseType = "arraybuffer";
+				x.responseType = settings.xhr_dlUseBlob ? "blob" : "arraybuffer";
 			} catch(e) {}
-			xhr[i].open("GET", settings.url_dl + url_sep(settings.url_dl) + (settings.mpot ? "cors=true&" : "") + "r=" + Math.random() + "&ckSize=" + settings.garbagePhp_chunkSize, true);
-			xhr[i].send();
+			x.send();
 		}, 1 + delay);
 	};
 	for (let i = 0; i < settings.xhr_dlMultistream; i++) {
@@ -374,7 +406,7 @@ function dlTest(done) {
 	interval = setInterval(function() {
 		tverb("DL: " + dlStatus + (graceTimeDone ? "" : " (in grace time)"));
 		const t = new Date().getTime() - startT;
-		if (graceTimeDone) dlProgress = (t + bonusT) / (settings.time_dl_max * 1000);
+		if (graceTimeDone && !unlimited) dlProgress = (t + bonusT) / (settings.time_dl_max * 1000);
 		if (t < 200) return;
 		if (!graceTimeDone) {
 			if (t > 1000 * settings.time_dlGraceTime) {
@@ -387,13 +419,15 @@ function dlTest(done) {
 			}
 		} else {
 			const speed = totLoaded / (t / 1000.0);
-			if (settings.time_auto) {
+			if (settings.time_auto && !unlimited) {
 				const bonus = (5.0 * speed) / 100000;
 				bonusT += bonus > 400 ? 400 : bonus;
 			}
 			dlStatus = ((speed * 8 * settings.overheadCompensationFactor) / (settings.useMebibits ? 1048576 : 1000000)).toFixed(2);
-			if ((t + bonusT) / 1000.0 > settings.time_dl_max || failed) {
+			failed = failed || performance.now() - lastDataAt >= transferIdleTimeout;
+			if ((!unlimited && (t + bonusT) / 1000.0 > settings.time_dl_max) || failed) {
 				if (failed || isNaN(dlStatus)) dlStatus = "Fail";
+				testState = 0;
 				clearRequests();
 				clearInterval(interval);
 				dlProgress = 1;
@@ -409,6 +443,7 @@ function ulTest(done) {
 	tverb("ulTest");
 	if (ulCalled) return;
 	ulCalled = true;
+	const unlimited = settings.time_ul_max === 0;
 	let r = new ArrayBuffer(1048576);
 	const maxInt = Math.pow(2, 32) - 1;
 	try {
@@ -427,6 +462,7 @@ function ulTest(done) {
 	reqsmall.push(r);
 	reqsmall = new Blob(reqsmall);
 	const testFunction = function() {
+		let lastDataAt = performance.now();
 		let totLoaded = 0.0, startT = new Date().getTime(), bonusT = 0, graceTimeDone = false, failed = false;
 		let startedStreams = [];
 		xhr = [];
@@ -442,25 +478,33 @@ function ulTest(done) {
 				let x = new XMLHttpRequest();
 				xhr[i] = x;
 				let requestFinished = false;
-				let restartRequested = false;
 				const finishRequest = function() {
 					if (requestFinished) return;
 					requestFinished = true;
 					streamMetrics.ulRequestsInFlight = Math.max(0, streamMetrics.ulRequestsInFlight - 1);
 				};
-				const restartStream = function() {
-					if (restartRequested) return;
-					restartRequested = true;
-					if (testState === 3) testStream(i, 0);
-				};
 				const handleRequestError = function() {
+					if (requestFinished) return;
 					tverb("ul stream failed " + i);
 					finishRequest();
 					if (settings.xhr_ignoreErrors === 0) failed = true;
 					try { x.abort(); } catch(e) {}
 					if (xhr[i] === x) delete xhr[i];
-					if (settings.xhr_ignoreErrors === 1) restartStream();
+					if (settings.xhr_ignoreErrors === 1 && testState === 3) testStream(i, retryDelay);
 				};
+				x.onload = function() {
+					if (x.status < 200 || x.status >= 300) {
+						handleRequestError();
+						return;
+					}
+					if (ie11workaround) {
+						totLoaded += reqsmall.size;
+						lastDataAt = performance.now();
+					}
+					finishRequest();
+					if (testState === 3) testStream(i, 0);
+				};
+				x.onerror = handleRequestError;
 				streamMetrics.ulRequestsInFlight++;
 				if (streamMetrics.ulRequestsInFlight > streamMetrics.ulPeakRequestsInFlight) {
 					streamMetrics.ulPeakRequestsInFlight = streamMetrics.ulRequestsInFlight;
@@ -476,35 +520,19 @@ function ulTest(done) {
 					}
 				}
 				if (ie11workaround) {
-					x.onload = function() {
-						tverb("ul stream progress event (ie11wa)");
-						totLoaded += reqsmall.size;
-						finishRequest();
-						restartStream();
-					};
-					x.onerror = handleRequestError;
 					x.open("POST", settings.url_ul + url_sep(settings.url_ul) + (settings.mpot ? "cors=true&" : "") + "r=" + Math.random(), true);
 					try { x.setRequestHeader("Content-Encoding", "identity"); } catch(e) {}
 					x.send(reqsmall);
 				} else {
 					x.upload.onprogress = function(event) {
 						tverb("ul stream progress event " + i + " " + event.loaded);
-						if (testState !== 3) { try { x.abort(); } catch(e) {} }
+						if (testState !== 3) return;
 						const loadDiff = event.loaded <= 0 ? 0 : event.loaded - prevLoaded;
 						if (isNaN(loadDiff) || !isFinite(loadDiff) || loadDiff < 0) return;
 						totLoaded += loadDiff;
+						if (loadDiff > 0) lastDataAt = performance.now();
 						prevLoaded = event.loaded;
 					};
-					x.upload.onload = function() {
-						tverb("ul request body sent " + i);
-						if (!settings.xhr_ulStrictConcurrency) restartStream();
-					};
-					x.onload = function() {
-						tverb("ul request response received " + i);
-						finishRequest();
-						if (settings.xhr_ulStrictConcurrency) restartStream();
-					};
-					x.onerror = handleRequestError;
 					x.upload.onerror = handleRequestError;
 					x.open("POST", settings.url_ul + url_sep(settings.url_ul) + (settings.mpot ? "cors=true&" : "") + "r=" + Math.random(), true);
 					try { x.setRequestHeader("Content-Encoding", "identity"); } catch(e) {}
@@ -518,7 +546,7 @@ function ulTest(done) {
 		interval = setInterval(function() {
 			tverb("UL: " + ulStatus + (graceTimeDone ? "" : " (in grace time)"));
 			const t = new Date().getTime() - startT;
-			if (graceTimeDone) ulProgress = (t + bonusT) / (settings.time_ul_max * 1000);
+			if (graceTimeDone && !unlimited) ulProgress = (t + bonusT) / (settings.time_ul_max * 1000);
 			if (t < 200) return;
 			if (!graceTimeDone) {
 				if (t > 1000 * settings.time_ulGraceTime) {
@@ -531,13 +559,15 @@ function ulTest(done) {
 				}
 			} else {
 				const speed = totLoaded / (t / 1000.0);
-				if (settings.time_auto) {
+				if (settings.time_auto && !unlimited) {
 					const bonus = (5.0 * speed) / 100000;
 					bonusT += bonus > 400 ? 400 : bonus;
 				}
 				ulStatus = ((speed * 8 * settings.overheadCompensationFactor) / (settings.useMebibits ? 1048576 : 1000000)).toFixed(2);
-				if ((t + bonusT) / 1000.0 > settings.time_ul_max || failed) {
+				failed = failed || performance.now() - lastDataAt >= transferIdleTimeout;
+				if ((!unlimited && (t + bonusT) / 1000.0 > settings.time_ul_max) || failed) {
 					if (failed || isNaN(ulStatus)) ulStatus = "Fail";
+					testState = 0;
 					clearRequests();
 					clearInterval(interval);
 					ulProgress = 1;
@@ -551,7 +581,8 @@ function ulTest(done) {
 		tverb("Sending POST request before performing upload test");
 		xhr = [];
 		xhr[0] = new XMLHttpRequest();
-		xhr[0].onload = xhr[0].onerror = function() {
+		xhr[0].timeout = 10000;
+		xhr[0].onload = xhr[0].onerror = xhr[0].ontimeout = function() {
 			tverb("POST request sent, starting upload test");
 			testFunction();
 		};
@@ -567,13 +598,21 @@ function pingTest(done) {
 	ptCalled = true;
 	const startT = new Date().getTime();
 	let prevT = null, ping = 0.0, jitter = 0.0, i = 0, prevInstspd = 0;
+	let retries = 0;
 	xhr = [];
 	const doPing = function() {
+		if (testState !== 2) return;
 		tverb("ping");
 		pingProgress = i / settings.count_ping;
 		prevT = new Date().getTime();
 		xhr[0] = new XMLHttpRequest();
+		xhr[0].timeout = 10000;
 		xhr[0].onload = function() {
+			if (xhr[0].status < 200 || xhr[0].status >= 300) {
+				xhr[0].onerror();
+				return;
+			}
+			retries = 0;
 			tverb("pong");
 			if (i === 0) {
 				prevT = new Date().getTime();
@@ -610,25 +649,28 @@ function pingTest(done) {
 				done();
 			}
 		};
-		xhr[0].onerror = function() {
+		xhr[0].onerror = xhr[0].ontimeout = function() {
 			tverb("ping failed");
-			if (settings.xhr_ignoreErrors === 0) {
+			if (settings.xhr_ignoreErrors === 1 && retries < 2) {
+				retries++;
+				setTimeout(doPing, retryDelay);
+				return;
+			}
+			if (settings.xhr_ignoreErrors !== 2) {
 				pingStatus = "Fail";
 				jitterStatus = "Fail";
 				clearRequests();
 				tlog("ping test failed, took " + (new Date().getTime() - startT) + "ms");
 				pingProgress = 1;
 				done();
+				return;
 			}
-			if (settings.xhr_ignoreErrors === 1) doPing();
-			if (settings.xhr_ignoreErrors === 2) {
-				i++;
-				if (i < settings.count_ping) doPing();
-				else {
-					pingProgress = 1;
-					tlog("ping: " + pingStatus + " jitter: " + jitterStatus + ", took " + (new Date().getTime() - startT) + "ms");
-					done();
-				}
+			i++;
+			if (i < settings.count_ping) doPing();
+			else {
+				pingProgress = 1;
+				tlog("ping: " + pingStatus + " jitter: " + jitterStatus + ", took " + (new Date().getTime() - startT) + "ms");
+				done();
 			}
 		};
 		xhr[0].open("GET", settings.url_ping + url_sep(settings.url_ping) + (settings.mpot ? "cors=true&" : "") + "r=" + Math.random(), true);
