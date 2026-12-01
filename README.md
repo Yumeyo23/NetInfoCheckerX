@@ -26,7 +26,7 @@ Next Generation of [NetInfoChecker](https://github.com/Yumeyo23/NetInfoChecker) 
 >
 > 由于用到了外部依赖，**部分依赖存在报毒问题**，建议关闭杀毒软件，或加信任后使用，后面介绍有详细的依赖列表
 >
-> 发布程序使用[ConfuserEx](https://github.com/mkaring/ConfuserEx)做基本保护。如对本程序安全问题存在任何疑惑，可自行决定是否使用本项目。
+> 发布程序使用Obfuscar做基本保护。如对本程序安全问题存在任何疑惑，可自行决定是否使用本项目。
 
 ## 下载
 
@@ -102,9 +102,9 @@ Next Generation of [NetInfoChecker](https://github.com/Yumeyo23/NetInfoChecker) 
 | [IP2Region.Net](https://www.nuget.org/packages/IP2Region.Net/) | Apache-2.0 | 程序内置 IP 地理位置数据库读取功能，用于主窗口、手动查询 IP 和 Trace+；NuGet 包直接使用，未修改   |
 | [MaxMind.DB](https://www.nuget.org/packages/MaxMind.DB) | Apache-2.0 | IP 地理位置数据库读取功能，用于主窗口、手动查询 IP 和 Trace+；NuGet 包直接使用，未修改。|
 | [DnsClient](https://www.nuget.org/packages/DnsClient/) | Apache-2.0 | DNS 劫持测试，NuGet 包直接使用，未修改 |
-| [WinDivert](https://github.com/basil00/WinDivert) | LGPL-3.0 or GPL-2.0 （本项目选择并整改符合 LGPL-3.0） | Trace+ 高精度测试，未修改 |
-| [Obfuscar](https://www.nuget.org/packages/Obfuscar) | MIT | 备用混淆器，目前发布版使用 [ConfuserEx](https://github.com/mkaring/ConfuserEx) |
-| [ConfuserEx](https://github.com/mkaring/ConfuserEx) | MIT | 当前发布版使用的混淆器 |
+| [WinDivert](https://github.com/basil00/WinDivert) | 本项目选择LGPL-3.0 | Trace+ 高精度测试，未修改 |
+| [Obfuscar](https://www.nuget.org/packages/Obfuscar) | MIT | 发布时使用混淆器
+| [ConfuserEx](https://github.com/mkaring/ConfuserEx) | MIT | 发布时使用混淆器
 | [SpeedTest.Net 节点](https://github.com/SukkaW/speedtest-net-servers) | MIT | 多出口测试 SpeedTest.Net 节点列表|
 | [IEEE 官方 MAC 地址表](http://standards-oui.ieee.org/oui/oui.csv)、[Wireshark MAC 地址表](https://www.wireshark.org/download/automated/data/manuf.gz) | / | 用于手动查询 MAC 地址，数据文件未修改 |
 | [NATMap](https://github.com/heiher/natmap) | MIT | NATMap映射工具GUI |
