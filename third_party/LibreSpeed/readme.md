@@ -2,9 +2,9 @@ LibreSpeed — Source and License Information
 
 Upstream: https://github.com/librespeed/speedtest
 
-Version / Release: 6.1.0
+Version / Release: 6.3.1
 
-Source code: https://github.com/librespeed/speedtest/archive/refs/tags/v6.1.0.zip
+Source code: https://github.com/librespeed/speedtest/archive/refs/tags/v6.3.1.zip
 
 License: LGPL-3.0-or-later
 
