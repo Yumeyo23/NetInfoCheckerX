@@ -49,7 +49,7 @@ function Speedtest() {
   this._settings = {}; //settings for the speed test worker
   this._state = 0; //0=adding settings, 1=adding servers, 2=server selection done, 3=test running, 4=done
   console.log(
-    "LibreSpeed by Federico Dossena v6.1.0 - https://github.com/librespeed/speedtest"
+    "LibreSpeed by Federico Dossena v6.3.1 (NICX) - https://github.com/librespeed/speedtest"
   );
 }
 
@@ -66,7 +66,7 @@ Speedtest.prototype = {
    * - parameter: string with the name of the parameter that you want to set
    * - value: new value for the parameter
    *
-   * Invalid values or nonexistant parameters will be ignored by the speed test worker.
+   * Invalid values or nonexistent parameters will be ignored by the speed test worker.
    */
   setParameter: function(parameter, value) {
     if (this._state == 3)
@@ -239,7 +239,11 @@ Speedtest.prototype = {
       const checkServer = function(server, done) {
         let i = 0;
         server.pingT = -1;
-        if (server.server.indexOf(location.protocol) == -1) done();
+        if (
+          location.protocol === "https:" &&
+          server.server.substring(0, 7).toLowerCase() === "http://"
+        )
+          done();
         else {
           const nextPing = function() {
             if (i++ == PINGS) {
@@ -319,10 +323,10 @@ Speedtest.prototype = {
    */
   start: function() {
     if (this._state == 3) throw "Test already running";
+    if (this._state == 1)
+      throw "When using multiple points of test, you must call selectServer before starting the test";
     this.worker = new Worker("speedtest_worker.js?r=" + Math.random());
     this.worker.onmessage = function(e) {
-      if (e.data === this._prevData) return;
-      else this._prevData = e.data;
       const data = JSON.parse(e.data);
       try {
         if (this.onupdate) this.onupdate(data);
@@ -330,14 +334,12 @@ Speedtest.prototype = {
         console.error("Speedtest onupdate event threw exception: " + e);
       }
       if (data.testState >= 4) {
-        clearInterval(this.updater);
-        this._state = 4;
-        try {
-          if (this.onend) this.onend(data.testState == 5);
-        } catch (e) {
-          console.error("Speedtest onend event threw exception: " + e);
-        }
+        this._finish(data.testState == 5);
       }
+    }.bind(this);
+    this.worker.onerror = function(e) {
+      console.error("Speedtest worker failed:", e.message);
+      this._finish(true);
     }.bind(this);
     this.updater = setInterval(
       function() {
@@ -345,8 +347,6 @@ Speedtest.prototype = {
       }.bind(this),
       200
     );
-    if (this._state == 1)
-        throw "When using multiple points of test, you must call selectServer before starting the test";
     if (this._state == 2) {
       this._settings.url_dl =
         this._selectedServer.server + this._selectedServer.dlURL;
@@ -368,6 +368,17 @@ Speedtest.prototype = {
     }
     this._state = 3;
     this.worker.postMessage("start " + JSON.stringify(this._settings));
+  },
+  _finish: function(aborted) {
+    clearInterval(this.updater);
+    this.worker.terminate();
+    this.worker = null;
+    this._state = 4;
+    try {
+      if (this.onend) this.onend(aborted);
+    } catch (e) {
+      console.error("Speedtest onend event threw exception: " + e);
+    }
   },
   /**
    * Aborts the test while it's running.
