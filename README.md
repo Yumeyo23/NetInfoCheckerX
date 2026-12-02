@@ -7,6 +7,8 @@ Next Generation of [NetInfoChecker](https://github.com/Yumeyo23/NetInfoChecker) 
 
 <img width="3000" height="1875" alt="功能预览261020" src="https://github.com/user-attachments/assets/4163d9cf-fd21-4cae-a0c1-5da533216162" />
 
+大AI时代，当下早已不缺同类软件，缺的是真正顺手、低占用、小而美的软件！不是所有都能立住规矩，部分Vibe程序占用大、越用越烧心、甚至走向收费。
+
 《网络综合查询器X》是由與夢Yumeyo原创开发、基于易语言版《[网络综合查询器](https://github.com/Yumeyo23/NetInfoChecker)》重制、以“小而美”为设计理念的全能向网络工具箱，适合网络爱好者常备日常使用。
 
 > [!CAUTION]
