@@ -40,7 +40,6 @@ namespace NetInfoCheckerX
         private CancellationTokenSource _cts;
         private bool isRunning = false;
         private bool _isClosing = false;
-        private static int _activeTests = 0;
         private bool isSettingsPrinted = false;
         private readonly Random _random = new Random();
         private bool _fatalError;
@@ -48,15 +47,12 @@ namespace NetInfoCheckerX
         private string _lastExceptionMessage;
         private DateTime _sessionStartTime;
         private string _startTimeStr;
-        private int _shardIndex;
-        private int _lastShardSec;
-        private double _baselineTps;
-        private int _nextCheckSec;
-        private double _scheduleDelaySum;
-        private int _scheduleDelayCount;
-        private int _loopIterationCount;
-        private int _rateDegradationCount;
-        private double _baselineIterations;
+        private readonly List<string> _outputShards = new List<string>();
+        private int _outputRows, _outputRowLimit;
+        private bool _measureOutput, _shardWarningShown;
+        private int _baselineOutputSamples, _outputWindowSamples, _slowOutputWindows;
+        private long _baselineOutputTicks, _baselineOutputChars, _outputWindowTicks, _outputWindowChars;
+        private double _nextOutputCheck, _nextPerformanceSplit, _nextShardRetry;
         private System.Windows.Forms.Timer _limitTimer;
         private int _remainingSeconds;
         private PingChart _chartForm;
@@ -66,6 +62,7 @@ namespace NetInfoCheckerX
         // 高频输出缓冲
         private readonly List<(string text, Color color, bool newLine)> _outputBuffer = new List<(string text, Color color, bool newLine)>();
         private readonly Stopwatch _flushWatch = Stopwatch.StartNew();
+        private readonly Stopwatch _chartClock = new Stopwatch();
         private bool _useBufferedOutput;
         private bool _suppressOutput;
         private const int MinTickForOutputFilter = 8;
@@ -194,7 +191,7 @@ namespace NetInfoCheckerX
 
             if (!_suppressOutput && _chartForm != null && !_chartForm.IsDisposed)
             {
-                double elapsed = (DateTime.Now - _sessionStartTime).TotalSeconds;
+                double elapsed = _chartClock.Elapsed.TotalSeconds;
                 _chartForm.AddDataPoint(elapsed, rtt);
             }
         }
@@ -206,10 +203,6 @@ namespace NetInfoCheckerX
             minCountIndex = 0; maxCountIndex = 0;
             _lastRtt = -1; _jitterWindow.Clear();
             _tickCurrentSec = -1; _tickPerSec.Clear();
-            _baselineTps = 0; _nextCheckSec = 0; _rateDegradationCount = 0;
-            _scheduleDelaySum = 0; _scheduleDelayCount = 0;
-            _loopIterationCount = 0; _rateDegradationCount = 0; _baselineIterations = 0;
-            _lastShardSec = 0;
             isSettingsPrinted = false;
             if (_chartForm != null && !_chartForm.IsDisposed)
             {
@@ -613,13 +606,15 @@ namespace NetInfoCheckerX
 
         private void CleanupTempFiles()
         {
-            if (_activeTests > 0) return;
-            try
-            {
-                foreach (string file in System.IO.Directory.GetFiles(Application.StartupPath, "NICX_Ping_Temp_*.txt"))
-                    System.IO.File.Delete(file);
-            }
-            catch { }
+            foreach (string path in _outputShards) TryDeleteShard(path);
+            _outputShards.Clear();
+        }
+
+        private static void TryDeleteShard(string path)
+        {
+            try { File.Delete(path); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         private bool ChartDependenciesAvailable()
@@ -774,7 +769,7 @@ namespace NetInfoCheckerX
             SaveSettings();
             _cts?.Cancel();
             _limitTimer?.Stop();
-            if (_activeTests <= 1) CleanupTempFiles();
+            CleanupTempFiles();
             try { _chartForm?.Shutdown(); _chartForm?.Dispose(); } catch { }
         }
 
@@ -880,8 +875,8 @@ namespace NetInfoCheckerX
             _fatalErrorMessage = null;
             _lastExceptionMessage = null;
             _sessionStartTime = DateTime.Now;
+            _chartClock.Restart();
             _startTimeStr = _sessionStartTime.ToString("yyyyMMdd_HHmmss");
-            _shardIndex = 0;
             if (radioICMP.Checked && !comboLocalEnd.Text.Contains("ICMP兼容模式"))
             {
                 IPAddress targetAddr = IPAddress.Parse(finalIP);
@@ -915,7 +910,6 @@ namespace NetInfoCheckerX
                 ? (int?)AppSettings.PingOutputThresholdMs : null;
             _cts = new CancellationTokenSource();
             isRunning = true;
-            _activeTests++;
             btnStart.Text = "停止";
             timeBeginPeriod(1);
             //设置Ping太快时加入倒计时防止滥刷 当tick≥8时
@@ -1052,6 +1046,15 @@ namespace NetInfoCheckerX
                 _useBufferedOutput = freq >= 4;
                 _whiteTextOnly = freq > 8;
                 _flushIntervalMs = freq >= 64 ? 200 : 100;
+                _measureOutput = freq >= MinTickForOutputFilter;
+                _outputRowLimit = _measureOutput && AppSettings.PingSplitByRows
+                    ? AppSettings.PingOutputRowsK * 1000 : 0;
+                _outputRows = _measureOutput ? CountOutputRows(richTextBox1.Text) : 0;
+                _baselineOutputSamples = _outputWindowSamples = _slowOutputWindows = 0;
+                _baselineOutputTicks = _baselineOutputChars = _outputWindowTicks = _outputWindowChars = 0;
+                _nextOutputCheck = _chartClock.Elapsed.TotalSeconds + 2;
+                _nextPerformanceSplit = _nextShardRetry = 0;
+                _shardWarningShown = false;
                 _flushWatch.Restart();
                 _statsWatch.Restart();
 
@@ -1083,8 +1086,6 @@ namespace NetInfoCheckerX
                     else if (radioTCP.Checked) await ExecuteTcpPing(finalIP, port, timeout, _cts.Token);
                     else await ExecuteUdpPing(finalIP, port, timeout, _cts.Token);
 
-                    _loopIterationCount++;
-
                     if (_fatalError)
                     {
                         _useBufferedOutput = false;
@@ -1098,28 +1099,14 @@ namespace NetInfoCheckerX
                     if (_useBufferedOutput && _flushWatch.ElapsedMilliseconds >= _flushIntervalMs)
                     {
                         FlushOutputBuffer();
+                        if (_measureOutput && await SplitOutputIfNeededAsync())
+                            nextFireTime = Stopwatch.GetTimestamp() - intervalTicks;
                         _flushWatch.Restart();
                     }
 
                     nextFireTime += intervalTicks;
                     long now = Stopwatch.GetTimestamp();
                     long waitTicks = nextFireTime - now;
-
-                    // 记录调度延迟（仅软件侧开销，不受丢包影响）
-                    double delayMs = waitTicks < 0 ? (-waitTicks * 1000.0 / Stopwatch.Frequency) : 0;
-                    _scheduleDelaySum += delayMs;
-                    _scheduleDelayCount++;
-
-                    int shardBefore = _shardIndex;
-                    CheckDegradation();
-                    if (_shardIndex != shardBefore)
-                    {
-                        // 分片操作阻塞了IO，重置调度基准
-                        nextFireTime = Stopwatch.GetTimestamp();
-                        _scheduleDelaySum = 0;
-                        _scheduleDelayCount = 0;
-                        _loopIterationCount = 0;
-                    }
 
                     if (waitTicks > 0)
                     {
@@ -1145,7 +1132,6 @@ namespace NetInfoCheckerX
                 {
                     _useBufferedOutput = false;
                     _whiteTextOnly = false;
-                    if (isRunning) { _activeTests--; }
                     isRunning = false;
                     _limitTimer.Stop();
                     timeEndPeriod(1);
@@ -1854,57 +1840,23 @@ namespace NetInfoCheckerX
                         sb.AppendLine($"[丢包/抖动]  {lblLoss2.Text}");
                         sb.AppendLine($"\n🔥 本次 Ping+ 输出详情");
 
-                        // 拼接所有分片文件
-                        string pattern = $"NICX_Ping_Temp_*_{pingType}_{comboTarget.Text}_{_startTimeStr}.txt";
-                        string[] shardFiles = System.IO.Directory.GetFiles(Application.StartupPath, pattern);
-                        if (shardFiles.Length > 0)
+                        using (var writer = new StreamWriter(sfd.FileName, false, Encoding.UTF8))
                         {
-                            // 按分片号排序
-                            Array.Sort(shardFiles, (a, b) =>
+                            writer.Write(sb.ToString());
+                            var buffer = new char[8192];
+                            foreach (string file in _outputShards)
                             {
-                                int ExtractNum(string path)
+                                using (var reader = new StreamReader(file, Encoding.UTF8))
                                 {
-                                    var name = System.IO.Path.GetFileNameWithoutExtension(path);
-                                    var parts = name.Split('_');
-                                    return parts.Length > 3 && int.TryParse(parts[3], out int n) ? n : 0;
+                                    int count;
+                                    while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
+                                        writer.Write(buffer, 0, count);
                                 }
-                                return ExtractNum(a).CompareTo(ExtractNum(b));
-                            });
-
-                            foreach (string file in shardFiles)
-                            {
-                                string content = System.IO.File.ReadAllText(file, Encoding.UTF8);
-                                // 去除末行分片标记
-                                int lastNewline = content.TrimEnd('\r', '\n').LastIndexOf('\n');
-                                if (lastNewline >= 0)
-                                {
-                                    string lastLine = content.Substring(lastNewline + 1).Trim();
-                                    if (lastLine.StartsWith("测试记录分片"))
-                                        content = content.Substring(0, lastNewline + 1);
-                                }
-                                sb.Append(content);
                             }
+                            writer.WriteLine(richTextBox1.Text);
+                            writer.WriteLine("\n=== 感谢使用 Ping+ ❤ 网络综合查询器X by Yumeyo ===");
+                            writer.WriteLine("======== 导出于 NetInfoCheckerX by Yumeyo ========\n");
                         }
-
-                        // 追加当前文本框内容（去除首行续接标记）
-                        {
-                            string rtbText = richTextBox1.Text;
-                            int firstNewline = rtbText.IndexOf('\n');
-                            if (firstNewline >= 0)
-                            {
-                                string firstLine = rtbText.Substring(0, firstNewline).Trim();
-                                if (firstLine.StartsWith("接测试记录分片"))
-                                    rtbText = rtbText.Substring(firstNewline + 1);
-                            }
-                            sb.Append(rtbText);
-                            if (!rtbText.EndsWith("\n"))
-                                sb.AppendLine();
-                        }
-
-                        sb.AppendLine($"\n=== 感谢使用 Ping+ ❤ 网络综合查询器X by Yumeyo ===");
-                        sb.AppendLine($"======== 导出于 NetInfoCheckerX by Yumeyo ========\n");
-
-                        System.IO.File.WriteAllText(sfd.FileName, sb.ToString(), Encoding.UTF8);
 
                         MessageBox.Show($"保存[{sfd.FileName}]成功!", "保存成功了", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
@@ -2021,135 +1973,155 @@ namespace NetInfoCheckerX
         {
             if (_outputBuffer.Count == 0) return;
 
+            int characters = 0;
+            if (_measureOutput)
+            {
+                foreach (var (text, _, newLine) in _outputBuffer)
+                {
+                    characters += text.Length + (newLine ? 1 : 0);
+                    _outputRows += CountOutputRows(text) + (newLine ? 1 : 0);
+                }
+            }
+            long started = _measureOutput ? Stopwatch.GetTimestamp() : 0;
             SendMessage(richTextBox1.Handle, WM_SETREDRAW, 0, 0);
-
-            if (_whiteTextOnly)
+            try
             {
-                var sb = new StringBuilder();
-                int count = _outputBuffer.Count;
-                for (int i = 0; i < count; i++)
+                if (_whiteTextOnly)
                 {
-                    var (text, _, newLine) = _outputBuffer[i];
-                    sb.Append(text);
-                    if (newLine) sb.AppendLine();
+                    var sb = new StringBuilder();
+                    int count = _outputBuffer.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        var (text, _, newLine) = _outputBuffer[i];
+                        sb.Append(text);
+                        if (newLine) sb.AppendLine();
+                    }
+                    _outputFonts.Append(sb.ToString(), Color.White, false);
                 }
-                _outputFonts.Append(sb.ToString(), Color.White, false);
+                else
+                {
+                    int count = _outputBuffer.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        var (text, color, newLine) = _outputBuffer[i];
+                        _outputFonts.Append(text, color, newLine);
+                    }
+                }
+                _outputBuffer.Clear();
             }
-            else
+            finally
             {
-                int count = _outputBuffer.Count;
-                for (int i = 0; i < count; i++)
-                {
-                    var (text, color, newLine) = _outputBuffer[i];
-                    _outputFonts.Append(text, color, newLine);
-                }
+                SendMessage(richTextBox1.Handle, WM_SETREDRAW, 1, 0);
             }
-            _outputBuffer.Clear();
-
-            SendMessage(richTextBox1.Handle, WM_SETREDRAW, 1, 0);
             richTextBox1.Invalidate();
             richTextBox1.ScrollToCaret();
+            if (_measureOutput) RecordOutputCost(characters, Stopwatch.GetTimestamp() - started);
         }
 
-        private void AutoSaveAndClear()
+        private static int CountOutputRows(string text)
         {
-            _shardIndex++;
-            string target = comboTarget.Text.Trim();
-            string proto = radioICMP.Checked ? "ICMP" : (radioTCP.Checked ? "TCP" : "UDP");
-            string fileName = $"NICX_Ping_Temp_{_shardIndex}_{proto}_{target}_{_startTimeStr}.txt";
-            string filePath = Path.Combine(Application.StartupPath, fileName);
-
-            // Flush any pending output before saving
-            FlushOutputBuffer();
-
-            // Snapshot text and write file on background thread
-            string rtfText = richTextBox1.Text;
-            Task.Run(() =>
-            {
-                try
-                {
-                    string shardFooter = $"测试记录分片{_shardIndex}\n";
-                    System.IO.File.WriteAllText(filePath, rtfText + shardFooter, Encoding.UTF8);
-                }
-                catch { }
-            });
-
-            richTextBox1.ResetText();
-            AppendColorText($"接测试记录分片{_shardIndex}", Color.Gray, true);
-
-            _outputBuffer.Clear();
-
-            // 重置监测状态（保留基准）
-            _rateDegradationCount = 0;
-            _scheduleDelaySum = 0;
-            _scheduleDelayCount = 0;
-            _loopIterationCount = 0;
-            int sec = (int)(DateTime.Now - _sessionStartTime).TotalSeconds;
-            _nextCheckSec = ((sec / 2) + 2) * 2;
+            int count = 0;
+            foreach (char c in text)
+                if (c == '\n') count++;
+            return count;
         }
 
-        private void CheckDegradation()
+        private static int FindOutputPrefixLength(string text, int rows)
         {
-            int currentSec = (int)(DateTime.Now - _sessionStartTime).TotalSeconds;
+            for (int i = 0; i < text.Length; i++)
+                if (text[i] == '\n' && --rows == 0) return i + 1;
+            return 0;
+        }
 
-            // 时间分片：每301秒(5分01秒)自动分片，不受tick速率/行数影响
-            if (!_suppressOutput && currentSec - _lastShardSec >= 301)
+        private void RecordOutputCost(int characters, long elapsedTicks)
+        {
+            if (characters < 128) return;
+            if (_baselineOutputSamples < 8)
             {
-                AutoSaveAndClear();
-                _lastShardSec = currentSec;
+                _baselineOutputSamples++;
+                _baselineOutputTicks += elapsedTicks;
+                _baselineOutputChars += characters;
                 return;
             }
+            _outputWindowTicks += elapsedTicks;
+            _outputWindowChars += characters;
+            _outputWindowSamples++;
+        }
 
-            if (AppSettings.DisablePingPerformanceCheck) return;
-
-            int freq = GetPingFrequency();
-            if (freq < 4) return;
-
-            // 基准采集稍延长到前4秒，降低 JIT、首次发包和绘图初始化造成的误判。
-            // 迭代基准仍折算为每2秒，后续检查频率与原设计保持一致。
-            if (_baselineTps == 0 && _nextCheckSec == 0 && currentSec >= 4)
+        private async Task<bool> SplitOutputIfNeededAsync()
+        {
+            double now = _chartClock.Elapsed.TotalSeconds;
+            bool rowsExceeded = _outputRowLimit > 0 && _outputRows >= _outputRowLimit;
+            if (now >= _nextOutputCheck)
             {
-                if (_scheduleDelayCount > 0)
-                    _baselineTps = _scheduleDelaySum / _scheduleDelayCount;
-                _baselineIterations = _loopIterationCount * 2.0 / Math.Max(1, currentSec);
-                _nextCheckSec = currentSec + 2;
-                _scheduleDelaySum = 0;
-                _scheduleDelayCount = 0;
-                _loopIterationCount = 0;
-            }
-            // 监测：每2秒评估（双指标并联）
-            else if (_nextCheckSec > 0 && currentSec >= _nextCheckSec)
-            {
-                bool degraded = false;
-
-                // 指标A：测试程序内部延迟是否过大
-                if (_scheduleDelayCount > 0)
+                _nextOutputCheck = now + 2;
+                if (_baselineOutputSamples == 8 && _outputWindowSamples >= 3)
                 {
-                    double avgDelay = _scheduleDelaySum / _scheduleDelayCount;
-                    if (_baselineTps > 0.01 && avgDelay > _baselineTps * 3.5 && avgDelay > 4.0)
-                        degraded = true;
-                }
-
-                // 指标B：实际速率低于基准75%（仍需连续2窗，保留高频Ping保护力度）
-                if (_baselineIterations > 0 && _loopIterationCount < _baselineIterations * 0.75)
-                    _rateDegradationCount++;
-                else
-                    _rateDegradationCount = 0;
-
-                _scheduleDelaySum = 0;
-                _scheduleDelayCount = 0;
-                _loopIterationCount = 0;
-
-                // 指标A单窗即触发，指标B连降2窗触发
-                if (!_suppressOutput && (degraded || _rateDegradationCount >= 2))
-                {
-                    AutoSaveAndClear();
+                    // 比较相同字符量所需的控件操作时间。效率 80% 相当于耗时达到基准的 1.25 倍。
+                    bool slow = _outputWindowTicks >= _outputWindowSamples * (Stopwatch.Frequency / 1000.0) &&
+                        (double)_outputWindowTicks / _outputWindowChars >
+                        1.25 * _baselineOutputTicks / _baselineOutputChars;
+                    _slowOutputWindows = slow ? _slowOutputWindows + 1 : 0;
                 }
                 else
-                {
-                    _nextCheckSec += 2;
-                }
+                    _slowOutputWindows = 0;
+
+                _outputWindowTicks = _outputWindowChars = 0;
+                _outputWindowSamples = 0;
             }
+
+            bool outputSlow = _slowOutputWindows >= 2 && _outputRows >= 500 && now >= _nextPerformanceSplit;
+            if ((!rowsExceeded && !outputSlow) || now < _nextShardRetry) return false;
+
+            // 只保存完整行。保留后半段原有的颜色、字体和最近结果。
+            string text = richTextBox1.Text;
+            int rowsToRemove = _outputRows / 2;
+            int prefixLength = FindOutputPrefixLength(text, rowsToRemove);
+            if (prefixLength == 0) return false;
+            string prefix = text.Substring(0, prefixLength);
+            string path = Path.Combine(Path.GetTempPath(), "NICX_Ping_Temp_" + Guid.NewGuid().ToString("N") + ".txt");
+
+            try
+            {
+                await Task.Run(() => File.WriteAllText(path, prefix, Encoding.UTF8));
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                TryDeleteShard(path);
+                _nextShardRetry = now + 10;
+                if (!_shardWarningShown && !_isClosing && !IsDisposed)
+                {
+                    _shardWarningShown = true;
+                    AppendColorText("日志分片写入失败，已保留屏幕上的记录：" + ex.Message, Color.Orange, true);
+                }
+                return true;
+            }
+
+            if (_isClosing || IsDisposed)
+            {
+                TryDeleteShard(path);
+                return true;
+            }
+
+            bool wasReadOnly = richTextBox1.ReadOnly;
+            try
+            {
+                richTextBox1.ReadOnly = false;
+                richTextBox1.Select(0, prefixLength);
+                richTextBox1.SelectedText = string.Empty;
+                richTextBox1.ClearUndo();
+            }
+            finally
+            {
+                richTextBox1.ReadOnly = wasReadOnly;
+            }
+            _outputShards.Add(path);
+            richTextBox1.Select(richTextBox1.TextLength, 0);
+            richTextBox1.ScrollToCaret();
+            _outputRows -= rowsToRemove;
+            _slowOutputWindows = 0;
+            _nextPerformanceSplit = _chartClock.Elapsed.TotalSeconds + 10;
+            return true;
         }
 
         private void AppendColorMap()
@@ -2255,8 +2227,8 @@ namespace NetInfoCheckerX
             var activeSettingHints = new List<string>();
             if (AppSettings.DisablePingLineChart)
                 activeSettingHints.Add("禁用折线图");
-            if (AppSettings.DisablePingPerformanceCheck)
-                activeSettingHints.Add("禁用性能损耗检测");
+            if (AppSettings.PingSplitByRows && GetPingFrequency() >= MinTickForOutputFilter)
+                activeSettingHints.Add($"按行数分片（{AppSettings.PingOutputRowsK}k 行）");
             if (_outputThresholdMs.HasValue)
                 activeSettingHints.Add($"成功结果仅显示延迟 > {_outputThresholdMs.Value}ms（超时和错误仍显示）");
 
