@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
@@ -67,34 +66,16 @@ namespace NetInfoCheckerX
         }
         public iPerfGUI()
         {
-            string appPath = Application.StartupPath;
-            var missing = new List<string>();
-            foreach (var f in new[] { "cygwin1.dll", "iperf3.exe" })
-            {
-                if (!File.Exists(Path.Combine(appPath, f))) missing.Add(f);
-            }
-
-            if (missing.Count > 0)
-            {
-                MessageBox.Show($"缺少运行iPerfGUI必要的文件：\n{string.Join("\n", missing)}\n建议重新打开/解压查询器X/检查杀毒软件喵。",
-                                "文件缺失了", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                throw new FileNotFoundException("缺少 iPerf 必要组件");
-            }
-
             InitializeComponent();
             this.FormClosing += iPerfGUI_FormClosing;
         }
 
         private async void btnClientStart_Click(object sender, EventArgs e)
         {
+            if (!FeatureFiles.Require(this, "iPerf 客户端", "iperf3.exe", "cygwin1.dll")) return;
             EnsureClientNICValid();
 
             string iperfPath = Path.Combine(Application.StartupPath, "iperf3.exe");
-            if (!File.Exists(iperfPath))
-            {
-                MessageBox.Show("找不到 iperf3.exe ", "启动错误了", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
 
             string serverIp = txtClientIP.Text.Trim();
             if (!IsValidHost(serverIp))
@@ -211,15 +192,10 @@ namespace NetInfoCheckerX
 
         private void btnServerStart_Click(object sender, EventArgs e)
         {
+            if (!FeatureFiles.Require(this, "iPerf 服务端", "iperf3.exe", "cygwin1.dll")) return;
             EnsureServerNICValid();
 
             string iperfPath = Path.Combine(Application.StartupPath, "iperf3.exe");
-
-            if (!File.Exists(iperfPath))
-            {
-                MessageBox.Show("找不到 iperf3.exe ", "启动错误了", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
 
             StringBuilder arguments = new StringBuilder();
             arguments.Append("-s");
@@ -366,7 +342,7 @@ namespace NetInfoCheckerX
                     btn.BackColor = btnDarkBack;
                     btn.FlatStyle = FlatStyle.Flat;
                     btn.FlatAppearance.BorderColor = Color.DimGray;
-                    btn.FlatAppearance.MouseOverBackColor = Global.Yumeyo;
+                    btn.FlatAppearance.MouseOverBackColor = Global.Yumeyo2;
                 }
             }
         }
