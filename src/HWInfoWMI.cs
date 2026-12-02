@@ -1291,20 +1291,32 @@ namespace NetInfoCheckerX
             return false;
         }
 
-        private bool IsWmiAvailable()
+        private static (bool Available, string InstallTimeText) ReadInstallationTime()
         {
+            const string unavailable = "系统安装: 无法获取(WMI服务未开启)";
             try
             {
                 using (var searcher = new ManagementObjectSearcher(
                     "SELECT InstallDate FROM Win32_OperatingSystem"))
+                using (var results = searcher.Get())
+                using (var os = results.Cast<ManagementObject>().FirstOrDefault())
                 {
-                    searcher.Get();
+                    string value = os?["InstallDate"]?.ToString();
+                    if (!string.IsNullOrEmpty(value))
+                    {
+                        try
+                        {
+                            DateTime date = ManagementDateTimeConverter.ToDateTime(value);
+                            return (true, $"系统安装: {date:yyyy-MM-dd HH:mm:ss}");
+                        }
+                        catch (ArgumentException) { }
+                    }
+                    return (true, unavailable);
                 }
-                return true;
             }
             catch
             {
-                return false;
+                return (false, unavailable);
             }
         }
 
@@ -1327,21 +1339,11 @@ namespace NetInfoCheckerX
 
             lblCheckTime.Text = "检测时间: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
 
-            try
-            {
-                var os = new ManagementObjectSearcher(
-                    "SELECT InstallDate FROM Win32_OperatingSystem").Get()
-                    .Cast<ManagementObject>().First();
-                var installDate = ManagementDateTimeConverter
-                    .ToDateTime(os["InstallDate"].ToString());
-                lblSysInsTime.Text = "系统安装: " + installDate.ToString("yyyy-MM-dd HH:mm:ss");
-            }
-            catch
-            {
-                lblSysInsTime.Text = "系统安装: 无法获取(WMI服务未开启)";
-            }
+            var installation = await Task.Run(ReadInstallationTime);
+            if (IsDisposed || Disposing) return;
+            lblSysInsTime.Text = installation.InstallTimeText;
 
-            if (!IsWmiAvailable())
+            if (!installation.Available)
             {
                 txtPCINFO.Text = "          🔴 硬件检测失败 🔴\r\n" +
                                  "错误信息: WMI服务未开启或不可用\r\n\r\n" +
@@ -1356,10 +1358,11 @@ namespace NetInfoCheckerX
             }
 
 
-            await Task.Run(() => LoadHardwareInfo());
+            string hardwareInfo = await Task.Run(LoadHardwareInfo);
+            if (!IsDisposed && !Disposing) txtPCINFO.Text = hardwareInfo;
         }
 
-        private void LoadHardwareInfo()
+        private string LoadHardwareInfo()
         {
             try
             {
@@ -1526,23 +1529,16 @@ namespace NetInfoCheckerX
                     }
                 }
 
-                this.Invoke((Action)(() =>
-                {
-                    txtPCINFO.Text = sb.ToString();
-                }));
+                return sb.ToString();
             }
             catch (Exception ex)
             {
-                string errorMsg = "🔴 硬件检测失败 🔴\r\n" +
+                return "🔴 硬件检测失败 🔴\r\n" +
                                   $"错误信息: {ex.Message}\r\n\r\n" +
                                   "可能原因:\r\n" +
                                   "1. WMI服务被禁用\r\n" +
                                   "2. 权限不足\r\n" +
                                   "3. 系统组件损坏";
-                this.Invoke((Action)(() =>
-                {
-                    txtPCINFO.Text = errorMsg;
-                }));
             }
         }
 
