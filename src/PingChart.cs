@@ -21,6 +21,9 @@ namespace NetInfoCheckerX
         private bool _chartDirty;
         private bool _allowClose;
         private double _lastSetXMin, _lastSetXMax;
+        private bool _viewportRequested;
+        private bool _fitAll;
+        private int _lastPlotWidth;
         private const double DisplayWindowSeconds = 10;//自动滚动显示秒
         private const double AutoScrollMarginSec = 2;
         private const int RefreshMs = 100;
@@ -40,7 +43,11 @@ namespace NetInfoCheckerX
             components = new System.ComponentModel.Container();
             InitializeComponent();
 
-            formsPlot1.MouseDoubleClick += (s, e) => { _autoScroll = true; };
+            formsPlot1.MouseDoubleClick += (s, e) => SetViewport(false);
+            formsPlot1.MouseClick += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Middle) SetViewport(true);
+            };
 
             var contextMenu = new ContextMenuStrip(components);
             contextMenu.Items.Add("复制图像", null, (s2, e2) =>
@@ -61,7 +68,7 @@ namespace NetInfoCheckerX
                 }
             });
             contextMenu.Items.Add(new ToolStripSeparator());
-            contextMenu.Items.Add("缩放至适应数据", null, (s2, e2) => formsPlot1.Plot.AxisAuto());
+            contextMenu.Items.Add("缩放至适应数据", null, (s2, e2) => SetViewport(true));
             contextMenu.Items.Add(new ToolStripSeparator());
             contextMenu.Items.Add("操作帮助", null, (s2, e2) =>
                 MessageBox.Show("左键拖拽：平移\n右键拖拽：框选缩放\n滚轮：缩放\n中键：适应数据\n双击：恢复自动滚动\n最小化：暂停绘制",
@@ -131,6 +138,8 @@ namespace NetInfoCheckerX
                 _rtts.Capacity = 8192;
                 _elapsedSeconds = 0;
                 _autoScroll = true;
+                _viewportRequested = true;
+                _fitAll = false;
             }
 
             UpdateTitle(target, protocol, tickRate);
@@ -164,6 +173,16 @@ namespace NetInfoCheckerX
             this.MinimumSize = this.Size;
         }
 
+        private void SetViewport(bool fitAll)
+        {
+            lock (_dataLock)
+            {
+                _autoScroll = !fitAll;
+                _fitAll = fitAll;
+                _viewportRequested = true;
+            }
+        }
+
         private void RefreshChart()
         {
             if (this.WindowState == FormWindowState.Minimized)
@@ -183,57 +202,38 @@ namespace NetInfoCheckerX
                 return;
             }
 
+            var plt = formsPlot1.Plot;
+            var limits = plt.GetAxisLimits();
+            double xMin, xMax;
             double[] xs, ys;
-            double elapsed;
-            bool autoScroll;
-
+            int width = Math.Max(1, formsPlot1.ClientSize.Width);
             lock (_dataLock)
             {
                 if (_times.Count == 0) return;
-                if (!_chartDirty) return;
-                xs = _times.ToArray();
-                ys = _rtts.ToArray();
-                elapsed = _elapsedSeconds;
-                autoScroll = _autoScroll;
-                _chartDirty = false;
-            }
+                bool moved = _lastSetXMax > _lastSetXMin &&
+                    (Math.Abs(limits.XMin - _lastSetXMin) > 1e-8 ||
+                     Math.Abs(limits.XMax - _lastSetXMax) > 1e-8);
+                if (!_chartDirty && !moved && !_viewportRequested && width == _lastPlotWidth) return;
+                if (moved && !_viewportRequested) _autoScroll = false;
 
-            var plt = formsPlot1.Plot;
-
-            // Detect user pan/zoom BEFORE setting limits
-            var curLimits = plt.GetAxisLimits();
-            if (_lastSetXMax > 0 && autoScroll)
-            {
-                if (Math.Abs(curLimits.XMin - _lastSetXMin) > 0.5 || Math.Abs(curLimits.XMax - _lastSetXMax) > 0.5)
+                xMax = _autoScroll ? _elapsedSeconds + AutoScrollMarginSec : limits.XMax;
+                xMin = _autoScroll ? Math.Max(0, xMax - DisplayWindowSeconds) : limits.XMin;
+                if (_fitAll)
                 {
-                    autoScroll = false;
-                    _autoScroll = false;
+                    xMin = _times[0];
+                    xMax = Math.Max(xMin + 0.001, _elapsedSeconds);
                 }
+
+                (xs, ys) = ChartViewport.Sample(_times, _rtts, xMin, xMax, width);
+                _chartDirty = false;
+                _viewportRequested = _fitAll = false;
+                _lastPlotWidth = width;
             }
 
             plt.Clear();
-
             DrawThresholdLines();
-
-            var scatter = plt.AddScatter(xs, ys, Color.Cyan, lineWidth: 1, markerSize: 0);
-            scatter.MarkerShape = ScottPlot.MarkerShape.filledCircle;
-
-            double xMin, xMax;
-            if (autoScroll)
-            {
-                xMax = elapsed + AutoScrollMarginSec;
-                xMin = Math.Max(0, xMax - DisplayWindowSeconds);
-            }
-            else
-            {
-                xMin = curLimits.XMin;
-                xMax = curLimits.XMax;
-                // Only resume auto-scroll if user scrolls past the latest data
-                if (elapsed > 0 && xMax >= elapsed + AutoScrollMarginSec)
-                {
-                    _autoScroll = true;
-                }
-            }
+            var scatter = xs.Length == 0 ? null : plt.AddScatter(xs, ys, Color.Cyan, lineWidth: 1, markerSize: 0);
+            if (scatter != null) scatter.MarkerShape = ScottPlot.MarkerShape.filledCircle;
 
             double yMin = double.MaxValue, yMax = double.MinValue;
             bool hasVisible = false;
@@ -248,7 +248,7 @@ namespace NetInfoCheckerX
                     visibleCount++;
                 }
             }
-            scatter.MarkerSize = visibleCount <= 200 ? 3 : 0;
+            if (scatter != null) scatter.MarkerSize = visibleCount <= 200 ? 3 : 0;
             if (!hasVisible) { yMin = 0; yMax = 100; }
             else
             {
