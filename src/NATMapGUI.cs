@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Drawing;
@@ -44,7 +44,6 @@ namespace NetInfoCheckerX
             InitializeComponent();
             defaultTitle = Text;
             if (LicenseManager.UsageMode == LicenseUsageMode.Designtime || DesignMode) return;
-            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             comboProtocol.SelectedIndex = 0;
             comboMode.SelectedIndex = 0;
             comboBindMode.SelectedIndex = 0;
