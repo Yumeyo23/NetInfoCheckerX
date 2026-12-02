@@ -7,11 +7,13 @@ using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Xml;
 using Open.Nat;
 
 namespace NetInfoCheckerX
@@ -26,14 +28,16 @@ namespace NetInfoCheckerX
         private bool _updatingServerSelection;
         private bool _isDiscovering;
         private bool _controlsBusy;
+        private CancellationTokenSource _mappingReadCancellation;
+        private bool _loadingSettings;
 
         private sealed class UpnpServerEntry
         {
-            internal IPAddress Address;
+            internal IPEndPoint EndPoint;
+            internal Uri ControlUri;
             internal NatDevice Device;
-            public override string ToString() => Address.ToString();
+            public override string ToString() => EndPoint.ToString();
         }
-        private readonly string[] requiredFiles;
         private bool _suppressNameUpdate = true;
         private SemaphoreSlim _scanSemaphore = new SemaphoreSlim(100);
         private bool _isConfirmingDelete = false;
@@ -45,7 +49,9 @@ namespace NetInfoCheckerX
         // 反射缓存：绕过 SSDP，直接从 TCP 端口拉取 UPnP 设备描述 XML
         private static System.Reflection.MethodInfo _cachedBuildMethod;
         private static System.Reflection.ConstructorInfo _cachedDeviceCtor;
-        private static object _cachedSearcher;
+        private static PropertyInfo _cachedControlUriProperty;
+        private static PropertyInfo _cachedHostEndPointProperty;
+        private static volatile object _cachedSearcher;
         private static readonly object _reflectionLock = new object();
 
         private static long WritePrivateProfileString(string section, string key, string val, string filePath)
@@ -54,6 +60,8 @@ namespace NetInfoCheckerX
             => IniFileHelper.GetPrivateProfileString(section, key, def, retVal, size, filePath);
 
         private string _iniPath = Path.Combine(Application.StartupPath, "NetInfoCheckerX.ini");
+        private const string SettingsSection = "UPnP";
+        private const string ClientIpPlaceholder = "{ClientIP}";
 
         [DllImport("user32.dll")]
         public static extern bool ReleaseCapture();
@@ -79,14 +87,79 @@ namespace NetInfoCheckerX
             return temp.ToString();
         }
 
+        private void SaveSettings()
+        {
+            try
+            {
+                WritePrivateProfileString(SettingsSection, "ClientPort", numClientPort.Value.ToString(), _iniPath);
+                WritePrivateProfileString(SettingsSection, "PublicPort", numPublicPort.Value.ToString(), _iniPath);
+                WritePrivateProfileString(SettingsSection, "TCP", chkTCP.Checked ? "1" : "0", _iniPath);
+                WritePrivateProfileString(SettingsSection, "UDP", chkUDP.Checked ? "1" : "0", _iniPath);
+                WritePrivateProfileString(SettingsSection, "LeaseTime", comboTime.Text, _iniPath);
+
+                // 默认映射名包含客户端 IP；用占位符保存后，启动时改用当前 IP 还原。
+                string mappingName = txtName.Text ?? string.Empty;
+                string clientIp = comboCilentIP.Text;
+                if (!string.IsNullOrEmpty(clientIp))
+                    mappingName = mappingName.Replace(clientIp, ClientIpPlaceholder);
+                WritePrivateProfileString(SettingsSection, "MappingName", mappingName, _iniPath);
+                WritePrivateProfileString(SettingsSection, "MappingNameSaved", "1", _iniPath);
+            }
+            catch { }
+        }
+
+        private void LoadSettings()
+        {
+            _loadingSettings = true;
+            _suppressNameUpdate = true;
+            bool restoredMappingName = false;
+            try
+            {
+                string value = ReadConfig(SettingsSection, "ClientPort");
+                if (decimal.TryParse(value, out decimal clientPort) &&
+                    clientPort >= numClientPort.Minimum && clientPort <= numClientPort.Maximum)
+                    numClientPort.Value = clientPort;
+
+                value = ReadConfig(SettingsSection, "PublicPort");
+                if (decimal.TryParse(value, out decimal publicPort) &&
+                    publicPort >= numPublicPort.Minimum && publicPort <= numPublicPort.Maximum)
+                    numPublicPort.Value = publicPort;
+
+                bool tcp = ReadConfig(SettingsSection, "TCP") != "0";
+                bool udp = ReadConfig(SettingsSection, "UDP") == "1";
+                if (tcp || udp)
+                {
+                    chkTCP.Checked = tcp;
+                    chkUDP.Checked = udp;
+                }
+
+                string leaseTime = ReadConfig(SettingsSection, "LeaseTime");
+                if (!string.IsNullOrEmpty(leaseTime))
+                {
+                    int index = comboTime.Items.IndexOf(leaseTime);
+                    if (index >= 0) comboTime.SelectedIndex = index;
+                }
+
+                string mappingName = ReadConfig(SettingsSection, "MappingName");
+                if (ReadConfig(SettingsSection, "MappingNameSaved") == "1")
+                {
+                    txtName.Text = mappingName.Replace(ClientIpPlaceholder, comboCilentIP.Text);
+                    restoredMappingName = true;
+                }
+            }
+            catch { }
+            finally
+            {
+                _loadingSettings = false;
+                _suppressNameUpdate = false;
+                if (!restoredMappingName) UpdateMappingName();
+            }
+        }
+
         public UPnP()
         {
             InitializeComponent();
             SetupGridCopyMenu();
-            requiredFiles = new string[]
-            {
-            "Open.Nat.dll",
-            };
         }
 
         private void ApplyUPnPTheme()
@@ -255,21 +328,17 @@ namespace NetInfoCheckerX
                     return;
                 }
                 IPAddress gateway = GetGatewayIp(selectedIp, selectedIp.ToString());
-                // 与旧版一样并行执行 SSDP 和网关常用端口探测；两路均完成后合并，
-                // 不因先找到一台服务器而取消另一路，保证能发现多个服务器。
-                Task<List<UpnpServerEntry>> ssdpTask = DiscoverDevicesOnInterface(selectedIp, 1500, token);
-                Task<NatDevice> commonPortsTask = DiscoverDeviceOnCommonPorts(gateway, selectedIp, token);
-                await Task.WhenAll(ssdpTask, commonPortsTask);
-                var servers = await ssdpTask;
-                var gatewayDevice = await commonPortsTask;
+                // 两路并行，保留各自发现的设备。只有合并结果为空时才进入全量扫描。
+                var results = await Task.WhenAll(
+                    DiscoverOrEmptyAsync(() => DiscoverDevicesOnInterface(selectedIp, 1500, token), "SSDP", token),
+                    DiscoverOrEmptyAsync(() => DiscoverDevicesOnCommonPorts(gateway, selectedIp, token), "常用端口", token));
                 token.ThrowIfCancellationRequested();
-                if (gatewayDevice != null)
-                    servers.Add(new UpnpServerEntry { Address = gateway, Device = gatewayDevice });
+                var servers = results.SelectMany(entries => entries).ToList();
                 if (servers.Count == 0 && gateway != null && CheckFullScanConfig())
                 {
                     var device = await RunFullScanLogic(gateway, selectedIp, token);
                     token.ThrowIfCancellationRequested();
-                    if (device != null) servers.Add(new UpnpServerEntry { Address = gateway, Device = device });
+                    if (device != null) servers.Add(device);
                 }
                 if (generation != _discoveryGeneration || IsDisposed || Disposing) return;
                 ApplyDiscoveredServers(servers, preferredServer);
@@ -300,10 +369,23 @@ namespace NetInfoCheckerX
                 comboUPnPServer.DroppedDown = true;
         }
 
+        private static async Task<List<UpnpServerEntry>> DiscoverOrEmptyAsync(
+            Func<Task<List<UpnpServerEntry>>> discover, string stage, CancellationToken token)
+        {
+            try { return await discover(); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                token.ThrowIfCancellationRequested();
+                System.Diagnostics.Debug.WriteLine($"UPnP {stage} 搜索失败：{ex.Message}");
+                return new List<UpnpServerEntry>();
+            }
+        }
+
         private void ApplyDiscoveredServers(List<UpnpServerEntry> servers, string preferredServer)
         {
-            var unique = servers.GroupBy(x => x.Address.ToString()).Select(x => x.First())
-                .OrderBy(x => x.Address.ToString(), StringComparer.Ordinal).ToList();
+            var unique = servers.GroupBy(x => x.ControlUri.AbsoluteUri, StringComparer.Ordinal)
+                .Select(x => x.First()).OrderBy(x => x.ControlUri.AbsoluteUri, StringComparer.Ordinal).ToList();
             _updatingServerSelection = true;
             comboUPnPServer.Items.Clear();
             _device = null;
@@ -313,12 +395,18 @@ namespace NetInfoCheckerX
                 if (unique.Count > 1) comboUPnPServer.Items.Add("请选择 UPnP 服务器");
                 foreach (var server in unique) comboUPnPServer.Items.Add(server);
             }
+            int widestItem = comboUPnPServer.Items.Cast<object>()
+                .Max(item => TextRenderer.MeasureText(item.ToString(), comboUPnPServer.Font).Width);
+            comboUPnPServer.DropDownWidth = Math.Min(Screen.FromControl(comboUPnPServer).WorkingArea.Width,
+                Math.Max(comboUPnPServer.Width, widestItem + SystemInformation.VerticalScrollBarWidth));
             comboUPnPServer.SelectedIndex = 0;
-            var preferred = unique.FirstOrDefault(x => x.Address.ToString() == preferredServer);
+            var preferred = unique.FirstOrDefault(x => x.ControlUri.AbsoluteUri == preferredServer);
             if (preferred != null) comboUPnPServer.SelectedItem = preferred;
             _updatingServerSelection = false;
-            ShowServerPrompt(unique.Count == 0 ? "未发现 UPnP 服务器，请检查路由器服务或刷新网卡重试。" :
-                "发现多个 UPnP 服务器，请先选择服务器，再操作映射。");
+            if (unique.Count == 0)
+                ShowServerPrompt("未发现 UPnP 服务器，请检查路由器服务或刷新网卡重试。");
+            else if (!(comboUPnPServer.SelectedItem is UpnpServerEntry))
+                ShowServerPrompt("发现多个 UPnP 服务器，请先选择服务器，再操作映射。");
         }
 
         private async Task<List<UpnpServerEntry>> DiscoverDevicesOnInterface(
@@ -331,8 +419,7 @@ namespace NetInfoCheckerX
                 "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
                 "upnp:rootdevice"
             };
-            var seenLocations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var locations = new List<Tuple<Uri, IPAddress>>();
+            var locations = new HashSet<string>(StringComparer.Ordinal);
 
             try
             {
@@ -409,13 +496,11 @@ namespace NetInfoCheckerX
 
                         string responseText = Encoding.UTF8.GetString(response.Buffer);
                         string location = GetSsdpHeaderValue(responseText, "LOCATION");
-                        if (string.IsNullOrWhiteSpace(location) || !seenLocations.Add(location)) continue;
-
                         Uri locationUri;
                         if (!Uri.TryCreate(location, UriKind.Absolute, out locationUri)) continue;
                         if (locationUri.Scheme != Uri.UriSchemeHttp && locationUri.Scheme != Uri.UriSchemeHttps) continue;
 
-                        locations.Add(Tuple.Create(locationUri, response.RemoteEndPoint.Address));
+                        locations.Add(locationUri.AbsoluteUri);
                     }
                 }
             }
@@ -431,20 +516,8 @@ namespace NetInfoCheckerX
             }
 
             // 解析设备描述不占用 SSDP 接收窗口，避免慢设备使其他回复丢失。
-            var results = await Task.WhenAll(locations.Select(location => Task.Run(() =>
-            {
-                token.ThrowIfCancellationRequested();
-                try
-                {
-                    IPAddress address;
-                    if (!IPAddress.TryParse(location.Item1.Host, out address)) address = location.Item2;
-                    if (address.AddressFamily != AddressFamily.InterNetwork) return null;
-                    object info = CallBuildUpnpNatDeviceInfo(localAddress, location.Item1.ToString());
-                    var device = info == null ? null : CreateUpnpDevice(info);
-                    return device == null ? null : new UpnpServerEntry { Address = address, Device = device };
-                }
-                catch { return null; }
-            }, token)));
+            var results = await Task.WhenAll(locations.Select(location =>
+                TryGetDeviceFromDescriptionAsync(localAddress, location, token)));
             token.ThrowIfCancellationRequested();
             return results.Where(x => x != null).ToList();
         }
@@ -456,19 +529,18 @@ namespace NetInfoCheckerX
                 exception.SocketErrorCode == SocketError.NetworkReset;
         }
 
-        private async Task<NatDevice> DiscoverDeviceOnCommonPorts(
+        private async Task<List<UpnpServerEntry>> DiscoverDevicesOnCommonPorts(
             IPAddress gateway, IPAddress localAddress, CancellationToken token)
         {
-            if (gateway == null) return null;
+            var devices = new List<UpnpServerEntry>();
+            if (gateway == null) return devices;
             foreach (int port in new[] { 1900, 2189, 2869, 5000, 5800, 5431, 80, 8080 })
             {
                 token.ThrowIfCancellationRequested();
                 if (!await QuickCheckPort(gateway, port, localAddress)) continue;
-                var device = await TryGetDeviceOnPort(gateway, port, localAddress);
-                token.ThrowIfCancellationRequested();
-                if (device != null) return device;
+                devices.AddRange(await GetDevicesOnPortAsync(gateway, port, localAddress, token, stopAfterFirst: false));
             }
-            return null;
+            return devices;
         }
 
         private static string GetSsdpHeaderValue(string response, string headerName)
@@ -484,21 +556,21 @@ namespace NetInfoCheckerX
             return null;
         }
 
-        private async Task<NatDevice> RunFullScanLogic(IPAddress gatewayIp, IPAddress localAddress, CancellationToken cancellationToken)
+        private async Task<UpnpServerEntry> RunFullScanLogic(IPAddress gatewayIp, IPAddress localAddress, CancellationToken cancellationToken)
         {
             var masterCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             return await Task.Run(async () =>
             {
-                var foundDevice = new TaskCompletionSource<NatDevice>(
+                var foundDevice = new TaskCompletionSource<UpnpServerEntry>(
                     TaskCreationOptions.RunContinuationsAsynchronously);
                 try
                 {
-                    const int firstPort = 1024;
+                    const int firstPort = 1;
                     const int lastPort = 65535;
                     const int workerCount = 500;
                     int nextPort = firstPort - 1;
 
-                    Func<Task<NatDevice>> scanWorker = async () =>
+                    Func<Task<UpnpServerEntry>> scanWorker = async () =>
                     {
                         while (!masterCts.IsCancellationRequested)
                         {
@@ -510,7 +582,9 @@ namespace NetInfoCheckerX
                                 if (masterCts.IsCancellationRequested) return null;
                                 if (await QuickCheckPort(gatewayIp, targetPort, localAddress))
                                 {
-                                    var device = await TryGetDeviceOnPort(gatewayIp, targetPort, localAddress);
+                                    var devices = await GetDevicesOnPortAsync(gatewayIp, targetPort, localAddress,
+                                        masterCts.Token, stopAfterFirst: true);
+                                    var device = devices.FirstOrDefault();
                                     if (device != null)
                                     {
                                         foundDevice.TrySetResult(device);
@@ -539,11 +613,11 @@ namespace NetInfoCheckerX
                         return null;
                     };
 
-                    var scanTasks = new Task<NatDevice>[workerCount];
+                    var scanTasks = new Task<UpnpServerEntry>[workerCount];
                     for (int i = 0; i < scanTasks.Length; i++)
                         scanTasks[i] = scanWorker();
 
-                    Task<NatDevice[]> allWorkers = Task.WhenAll(scanTasks);
+                    Task<UpnpServerEntry[]> allWorkers = Task.WhenAll(scanTasks);
                     Task completed = await Task.WhenAny(foundDevice.Task, allWorkers);
                     if (completed == foundDevice.Task)
                     {
@@ -582,7 +656,8 @@ namespace NetInfoCheckerX
             return false;
         }
 
-        private async Task<NatDevice> TryGetDeviceOnPort(IPAddress gatewayIp, int port, IPAddress localAddress)
+        private async Task<List<UpnpServerEntry>> GetDevicesOnPortAsync(
+            IPAddress gatewayIp, int port, IPAddress localAddress, CancellationToken token, bool stopAfterFirst)
         {
             string[] commonPaths = {
                 "/rootDesc.xml",
@@ -594,31 +669,48 @@ namespace NetInfoCheckerX
                 "/upnp/desc.xml"
             };
 
+            var devices = new List<UpnpServerEntry>();
             foreach (string path in commonPaths)
             {
                 string url = $"http://{gatewayIp}:{port}{path}";
+                var device = await TryGetDeviceFromDescriptionAsync(localAddress, url, token);
+                if (device == null) continue;
+                devices.Add(device);
+                if (stopAfterFirst) break;
+            }
+            return devices;
+        }
+
+        private static async Task<UpnpServerEntry> TryGetDeviceFromDescriptionAsync(
+            IPAddress localAddress, string url, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Task<UpnpServerEntry> downloadTask = Task.Run(() =>
+            {
                 try
                 {
-                    NatDevice device;
-                    using (var cts = new CancellationTokenSource(800))
+                    var info = CallBuildUpnpNatDeviceInfo(localAddress, url);
+                    if (info == null) return null;
+                    var controlUri = _cachedControlUriProperty.GetValue(info) as Uri;
+                    var endPoint = _cachedHostEndPointProperty.GetValue(info) as IPEndPoint;
+                    if (controlUri == null || !controlUri.IsAbsoluteUri || endPoint == null) return null;
+                    return new UpnpServerEntry
                     {
-                        device = await Task.Run(() =>
-                        {
-                            try
-                            {
-                                var info = CallBuildUpnpNatDeviceInfo(localAddress, url);
-                                if (info == null) return null;
-                                return CreateUpnpDevice(info);
-                            }
-                            catch { return null; }
-                        }, cts.Token);
-                    }
-
-                    if (device != null) return device;
+                        EndPoint = endPoint,
+                        ControlUri = controlUri,
+                        Device = CreateUpnpDevice(info)
+                    };
                 }
-                catch { }
+                catch { return null; }
+            });
+
+            if (await Task.WhenAny(downloadTask, Task.Delay(800, token)) != downloadTask)
+            {
+                token.ThrowIfCancellationRequested();
+                _ = downloadTask.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                return null;
             }
-            return null;
+            return await downloadTask;
         }
 
         private static object CallBuildUpnpNatDeviceInfo(IPAddress localAddress, string url)
@@ -652,13 +744,18 @@ namespace NetInfoCheckerX
                     null, new[] { ipProviderInterfaceType }, null);
                 if (searcherConstructor == null)
                     throw new MissingMethodException("Open.Nat.UpnpSearcher 构造函数不可用");
-                _cachedSearcher = searcherConstructor.Invoke(new[] { ipProvider });
                 _cachedBuildMethod = searcherType.GetMethod("BuildUpnpNatDeviceInfo",
                     System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
                 var deviceType = asm.GetType("Open.Nat.UpnpNatDevice");
+                var deviceInfoType = asm.GetType("Open.Nat.UpnpNatDeviceInfo");
+                _cachedControlUriProperty = deviceInfoType.GetProperty("ServiceControlUri",
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                _cachedHostEndPointProperty = deviceInfoType.GetProperty("HostEndPoint",
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
                 _cachedDeviceCtor = deviceType.GetConstructor(
                     System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
-                    null, new[] { asm.GetType("Open.Nat.UpnpNatDeviceInfo") }, null);
+                    null, new[] { deviceInfoType }, null);
+                _cachedSearcher = searcherConstructor.Invoke(new[] { ipProvider });
             }
         }
 
@@ -796,10 +893,14 @@ namespace NetInfoCheckerX
 
         private async Task RefreshListInternal()
         {
+            _mappingReadCancellation?.Cancel();
+            var cancellation = new CancellationTokenSource();
+            _mappingReadCancellation = cancellation;
+            CancellationToken token = cancellation.Token;
+            NatDevice device = _device;
             dataGridView1.Rows.Clear();
             try
             {
-                var device = await GetNatDevice();
                 if (device == null)
                 {
                     ShowServerPrompt("请先点击“获取映射”扫描服务器，再选择 UPnP 服务器。");
@@ -807,38 +908,108 @@ namespace NetInfoCheckerX
                     return;
                 }
 
-                var mappings = await device.GetAllMappingsAsync();
-                if (!ReferenceEquals(device, _device) || IsDisposed || Disposing) return;
-                var sortedList = mappings.OrderBy(x => x.PrivateIP.ToString())
-                                         .ThenBy(x => x.PrivatePort)
-                                         .ToList();
-
-                if (sortedList.Count == 0)
+                ShowServerPrompt("正在读取映射…");
+                var mappings = new List<Mapping>();
+                bool incremental = await ReadMappingsIncrementallyAsync(device, mapping =>
                 {
-                    dataGridView1.Rows.Add(null, "当前没有任何映射规则", null, null, "喵", null, "");
-                    return;
-                }
-
-                for (int i = 0; i < sortedList.Count; i++)
-                {
-                    var m = sortedList[i];
-                    string expireDisplay = m.Expiration.Year < 2000 ? "永久" : m.Expiration.ToLocalTime().ToString();
-                    dataGridView1.Rows.Add(
-                        i + 1,
-                        m.PrivateIP,
-                        m.PrivatePort,
-                        m.PublicPort,
-                        m.Protocol.ToString().ToUpper(),
-                        expireDisplay,
-                        m.Description
-                    );
-                }
+                    if (mappings.Count == 0) dataGridView1.Rows.Clear();
+                    mappings.Add(mapping);
+                    AddMappingRow(mapping, mappings.Count);
+                }, token);
+                if (!incremental) mappings.AddRange(await device.GetAllMappingsAsync());
+                if (!token.IsCancellationRequested && ReferenceEquals(device, _device) && !IsDisposed && !Disposing)
+                    ShowMappings(mappings);
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex)
             {
-                if (IsDisposed || Disposing) return;
+                if (token.IsCancellationRequested || !ReferenceEquals(device, _device) || IsDisposed || Disposing) return;
+                if (dataGridView1.Rows.Count == 1 && dataGridView1.Rows[0].Tag == null)
+                    dataGridView1.Rows.Clear();
                 dataGridView1.Rows.Add(null, "读取异常：", ex.Message, null, "喵", null, "");
             }
+            finally
+            {
+                if (ReferenceEquals(_mappingReadCancellation, cancellation)) _mappingReadCancellation = null;
+                cancellation.Dispose();
+            }
+        }
+
+        private void ShowMappings(IEnumerable<Mapping> mappings)
+        {
+            dataGridView1.Rows.Clear();
+            int number = 0;
+            foreach (var mapping in mappings.OrderBy(x => x.PrivateIP.ToString()).ThenBy(x => x.PrivatePort))
+                AddMappingRow(mapping, ++number);
+            if (number == 0)
+                dataGridView1.Rows.Add(null, "当前没有任何映射规则", null, null, "喵", null, "");
+        }
+
+        private void AddMappingRow(Mapping mapping, int number)
+        {
+            // Open.NAT 将租期为 0 的映射的 Expiration 设为读取时刻。
+            string expiry = mapping.Lifetime == 0 ? "永久" : mapping.Expiration.ToLocalTime().ToString();
+            int index = dataGridView1.Rows.Add(number, mapping.PrivateIP, mapping.PrivatePort,
+                mapping.PublicPort, mapping.Protocol.ToString().ToUpper(), expiry, mapping.Description);
+            dataGridView1.Rows[index].Tag = mapping;
+        }
+
+        private static async Task<bool> ReadMappingsIncrementallyAsync(NatDevice device,
+            Action<Mapping> onMapping, CancellationToken token)
+        {
+            // Open.NAT 2.1.0 的公开接口只返回完整列表。复用同一设备的 SOAP 客户端和响应解析器。
+            const BindingFlags members = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            Type deviceType = device.GetType();
+            if (deviceType.FullName != "Open.Nat.UpnpNatDevice") return false;
+            object client = deviceType.GetField("_soapClient", members)?.GetValue(device);
+            object info = deviceType.GetField("DeviceInfo", members)?.GetValue(device);
+            string serviceType = info?.GetType().GetProperty("ServiceType", members)?.GetValue(info) as string;
+            MethodInfo invoke = client?.GetType().GetMethod("InvokeAsync", members, null,
+                new[] { typeof(string), typeof(IDictionary<string, object>) }, null);
+            Type replyType = deviceType.Assembly.GetType("Open.Nat.GetPortMappingEntryResponseMessage");
+            ConstructorInfo replyConstructor = replyType?.GetConstructor(members, null,
+                new[] { typeof(XmlDocument), typeof(string), typeof(bool) }, null);
+            PropertyInfo host = replyType?.GetProperty("InternalClient", members);
+            PropertyInfo protocol = replyType?.GetProperty("Protocol", members);
+            PropertyInfo privatePort = replyType?.GetProperty("InternalPort", members);
+            PropertyInfo publicPort = replyType?.GetProperty("ExternalPort", members);
+            PropertyInfo lifetime = replyType?.GetProperty("LeaseDuration", members);
+            PropertyInfo description = replyType?.GetProperty("PortMappingDescription", members);
+            if (invoke == null || serviceType == null || replyConstructor == null || host == null ||
+                protocol == null || privatePort == null || publicPort == null || lifetime == null || description == null)
+                return false;
+
+            for (int index = 0; index <= ushort.MaxValue; index++)
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    var args = new Dictionary<string, object> { { "NewPortMappingIndex", index } };
+                    var request = (Task<XmlDocument>)invoke.Invoke(client, new object[] { "GetGenericPortMappingEntry", args });
+                    using (var wait = CancellationTokenSource.CreateLinkedTokenSource(token))
+                    {
+                        if (await Task.WhenAny(request, Task.Delay(4000, wait.Token)) != request)
+                        {
+                            _ = request.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                            token.ThrowIfCancellationRequested();
+                            throw new TimeoutException("等待 UPnP 服务器返回映射条目超时。");
+                        }
+                        wait.Cancel();
+                    }
+                    XmlDocument response = await request;
+                    token.ThrowIfCancellationRequested();
+                    object reply = replyConstructor.Invoke(new object[] { response, serviceType, true });
+                    if (IPAddress.TryParse((string)host.GetValue(reply), out IPAddress address))
+                        onMapping(new Mapping((Protocol)protocol.GetValue(reply), address, (int)privatePort.GetValue(reply),
+                            (int)publicPort.GetValue(reply), (int)lifetime.GetValue(reply), (string)description.GetValue(reply)));
+                }
+                catch (MappingException ex) when (ex.ErrorCode == 713 || ex.ErrorCode == 714 || ex.ErrorCode == 402)
+                {
+                    // 402 是 Open.NAT 对部分路由器的兼容终止码。
+                    break;
+                }
+            }
+            return true;
         }
 
         #endregion
@@ -854,7 +1025,7 @@ namespace NetInfoCheckerX
             {
                 timer1.Stop();
                 btnRefresh.Text = "获取中...";
-                string preferred = (comboUPnPServer.SelectedItem as UpnpServerEntry)?.Address.ToString();
+                string preferred = (comboUPnPServer.SelectedItem as UpnpServerEntry)?.ControlUri.AbsoluteUri;
                 await DiscoverServersAsync(preferred);
             }
             catch (Exception ex)
@@ -1026,17 +1197,9 @@ namespace NetInfoCheckerX
                 if (device == null) return;
 
                 var mappings = await device.GetAllMappingsAsync();
-                var sortedList = mappings.OrderBy(x => x.PrivateIP.ToString()).ThenBy(x => x.PrivatePort).ToList();
-
-                var selectedMappings = new List<Mapping>();
-                foreach (DataGridViewRow row in dataGridView1.SelectedRows)
-                {
-                    if (row.Cells[0].Value != null && int.TryParse(row.Cells[0].Value.ToString(), out int seq))
-                    {
-                        if (seq > 0 && seq <= sortedList.Count)
-                            selectedMappings.Add(sortedList[seq - 1]);
-                    }
-                }
+                var selectedMappings = dataGridView1.SelectedRows.Cast<DataGridViewRow>()
+                    .Select(row => row.Tag).OfType<Mapping>()
+                    .Where(selected => mappings.Any(current => IsSamePortMapping(selected, current))).ToList();
 
                 int attempted = 0;
                 foreach (Mapping mapping in selectedMappings)
@@ -1096,7 +1259,6 @@ namespace NetInfoCheckerX
                 btnDelAll.Text = "确认全删";
                 btnDelAll.BackColor = Color.Red;
                 btnDelAll.ForeColor = Color.Yellow;
-                btnDelAll.Font = new Font(btnDelAll.Font, FontStyle.Bold);
 
                 await Task.Run(async () =>
                 {
@@ -1169,7 +1331,6 @@ namespace NetInfoCheckerX
         private void RestoreDelAllButton()
         {
             btnDelAll.Text = "删除全部";
-            btnDelAll.Font = new Font(btnDelAll.Font, FontStyle.Bold);
             ApplyUPnPButtonTheme(btnDelAll);
         }
 
@@ -1185,6 +1346,7 @@ namespace NetInfoCheckerX
 
         private void ResetServerDiscovery()
         {
+            _mappingReadCancellation?.Cancel();
             _discoveryCancellation?.Cancel();
             _discoveryGeneration++;
             _isDiscovering = false;
@@ -1207,35 +1369,6 @@ namespace NetInfoCheckerX
             this.MouseDown += MyMouseDown;
             pictureBox1.MouseDown += MyMouseDown;
             ApplyUPnPTheme();
-            try
-            {
-                string appPath = Application.StartupPath;
-                List<string> missingFiles = new List<string>();
-
-                foreach (string file in requiredFiles)
-                {
-                    string filePath = Path.Combine(appPath, file);
-                    if (!File.Exists(filePath))
-                    {
-                        missingFiles.Add(file);
-                    }
-                }
-
-                if (missingFiles.Count > 0)
-                {
-                    string message = $"缺少运行UPNP中控台必要的文件：\n{string.Join("\n", missingFiles)}\n\n建议重新打开/解压查询器X/检查杀毒软件喵。";
-                    MessageBox.Show(message, "文件缺失了", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    this.Close();
-                    return;
-                }
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"检查文件时出错：{ex.Message}", "错误",
-                    MessageBoxButtons.OK, MessageBoxIcon.Error);
-                this.Close();
-                return;
-            }
             InitIpLists();
             ResetTimer();
             comboTime.SelectedIndex = 2;
@@ -1243,8 +1376,7 @@ namespace NetInfoCheckerX
             comboCilentIP.SelectedIndexChanged += (s, ea) => UpdateMappingName();
             comboTime.SelectedIndexChanged += (s, ea) => UpdateMappingName();
 
-            _suppressNameUpdate = false;
-            UpdateMappingName();
+            LoadSettings();
 
             CloudControl.UsedTimesCounter("UPnP");
         }
@@ -1375,6 +1507,8 @@ namespace NetInfoCheckerX
 
         private void UPnP_FormClosing(object sender, FormClosingEventArgs e)
         {
+            SaveSettings();
+            _mappingReadCancellation?.Cancel();
             _discoveryGeneration++;
             _discoveryCancellation?.Cancel();
             timer1.Stop();
@@ -1439,6 +1573,7 @@ namespace NetInfoCheckerX
 
         private void KeepOneProtocolSelected(CheckBox changedCheckBox)
         {
+            if (_loadingSettings) return;
             if (!chkTCP.Checked && !chkUDP.Checked)
             {
                 changedCheckBox.Checked = true;
