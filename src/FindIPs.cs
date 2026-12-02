@@ -18,12 +18,15 @@ namespace NetInfoCheckerX
         private const string IniKeyCompactRows = "CompactRows";
         private static readonly char[] IpSeparators = { ',', '，' };
 
-        private readonly SemaphoreSlim _geoSemaphore = new SemaphoreSlim(3, 3);
+        private const int MaxConcurrentGeoQueries = 3;
+        private const int LocalLookupBatchSize = 128;
+        private readonly SemaphoreSlim _geoSemaphore = new SemaphoreSlim(MaxConcurrentGeoQueries, MaxConcurrentGeoQueries);
         private readonly Dictionary<string, DataGridViewRow> _gridRows =
             new Dictionary<string, DataGridViewRow>();
 
         private readonly object _runLock = new object();
         private CancellationTokenSource _runCts;
+        private CancellationTokenSource _inputCts;
         private int _runId;
         private int _geoTotal;
         private int _geoDone;
@@ -55,20 +58,8 @@ namespace NetInfoCheckerX
             if (coIP.Width < coIP.MinimumWidth) coIP.Width = coIP.MinimumWidth;
         }
 
-        private void FitIpColumnWidth()
+        private void FitIpColumnWidth(int widest)
         {
-            int widest = TextRenderer.MeasureText(coIP.HeaderText,
-                dataGridView1.Font).Width;
-            foreach (DataGridViewRow row in dataGridView1.Rows)
-            {
-                if (row.IsNewRow) continue;
-
-                int width = TextRenderer.MeasureText(
-                    Convert.ToString(row.Cells[coIP.Name].Value),
-                    dataGridView1.Font).Width;
-                if (width > widest) widest = width;
-            }
-
             float dpiScale = dataGridView1.DeviceDpi / 96F;
             coIP.Width = Math.Max(coIP.MinimumWidth,
                 widest + (int)Math.Ceiling(24F * dpiScale));
@@ -78,13 +69,9 @@ namespace NetInfoCheckerX
         {
             this.MinimumSize = this.Size;
             lblVersion.Text = Global.exeName + " " + Global.Version;
-            comboGEO.Items.Clear();
-            foreach (var provider in Api2.GeoCN_Providers)
-                comboGEO.Items.Add(provider.Name);
-
-            string geoToolTip = Api2.GetExternalToolTip("GEOCN");
-            if (!string.IsNullOrWhiteSpace(geoToolTip))
-                toolTip1.SetToolTip(comboGEO, geoToolTip);
+            _refreshGeoProviders = CustomConfigurationUi.TrackGeoProviders(comboGEO, toolTip1);
+            _refreshGeoProviders();
+            Activated += (s, args) => _refreshGeoProviders();
 
             int savedIndex = ReadGeoIndexFromIni();
             if (savedIndex >= 0 && savedIndex < comboGEO.Items.Count)
@@ -118,6 +105,7 @@ namespace NetInfoCheckerX
         private void FindIPs_FormClosing(object sender, FormClosingEventArgs e)
         {
             SaveRowHeightSetting();
+            _inputCts?.Cancel();
 
             // 只发取消信号，不等待在途请求，避免关闭窗口时卡住界面。
             lock (_runLock)
@@ -227,58 +215,46 @@ namespace NetInfoCheckerX
 
         #region 输入解析
 
-        private bool TryParseAddresses(out List<string> addresses, out int invalidCount,
-            out string error)
+        private static bool TryParseAddresses(string raw, CancellationToken token,
+            out List<string> addresses, out int invalidCount, out string error)
         {
             addresses = new List<string>();
             invalidCount = 0;
             error = null;
 
-            string raw = txtIPs.Text.Trim().Trim('"');
             if (raw.Length == 0)
             {
                 error = "当前没有有效内容，不可以查询";
                 return false;
             }
 
-            var candidates = new List<string>();
-            bool fromFile = false;
-            if (File.Exists(raw))
-            {
-                try
-                {
-                    candidates.AddRange(File.ReadAllLines(raw));
-                    fromFile = true;
-                }
-                catch (Exception ex)
-                {
-                    error = "读取文件失败：" + ex.Message;
-                    return false;
-                }
-            }
-            else if (raw.IndexOfAny(IpSeparators) >= 0)
-            {
-                candidates.AddRange(raw.Split(IpSeparators, StringSplitOptions.None));
-            }
-            else
-            {
-                candidates.Add(raw);
-            }
-
+            bool fromFile = File.Exists(raw);
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (string candidate in candidates)
+            try
             {
-                string text = (candidate ?? string.Empty).Trim();
-                if (text.Length == 0) continue;
+                IEnumerable<string> candidates = fromFile
+                    ? File.ReadLines(raw)
+                    : raw.Split(IpSeparators, StringSplitOptions.RemoveEmptyEntries);
+                foreach (string candidate in candidates)
+                {
+                    token.ThrowIfCancellationRequested();
+                    string text = candidate.Trim();
+                    if (text.Length == 0) continue;
 
-                if (TextHelper.TryNormalizeIP(text, out string normalized))
-                {
-                    if (seen.Add(normalized)) addresses.Add(normalized);
+                    if (TextHelper.TryNormalizeIP(text, out string normalized))
+                    {
+                        if (seen.Add(normalized)) addresses.Add(normalized);
+                    }
+                    else
+                    {
+                        invalidCount++;
+                    }
                 }
-                else
-                {
-                    invalidCount++;
-                }
+            }
+            catch (Exception ex) when (fromFile && !(ex is OperationCanceledException))
+            {
+                error = "读取文件失败：" + ex.Message;
+                return false;
             }
 
             if (addresses.Count == 0)
@@ -322,19 +298,45 @@ namespace NetInfoCheckerX
 
         #region 查询
 
+        private Action _refreshGeoProviders;
+
         private async void btnOK_Click(object sender, EventArgs e)
         {
             if (!CloudControl.CheckClickRate((Control)sender, toolTip1)) return;
 
-            if (!TryParseAddresses(out List<string> addresses, out int invalidCount,
-                    out string error))
+            string raw = txtIPs.Text.Trim().Trim('"');
+            _inputCts?.Cancel();
+            var inputCts = new CancellationTokenSource();
+            _inputCts = inputCts;
+            (bool Success, List<string> Addresses, int InvalidCount, string Error) input;
+            try
             {
-                ShowInputTip(error);
+                input = await Task.Run(() =>
+                {
+                    bool success = TryParseAddresses(raw, inputCts.Token,
+                        out List<string> parsedAddresses, out int invalidCount, out string error);
+                    return (success, parsedAddresses, invalidCount, error);
+                });
+                if (inputCts.IsCancellationRequested || IsDisposed || Disposing) return;
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            finally
+            {
+                if (ReferenceEquals(_inputCts, inputCts)) _inputCts = null;
+                inputCts.Dispose();
+            }
+            if (!input.Success)
+            {
+                ShowInputTip(input.Error);
                 return;
             }
 
-            int providerIndex = comboGEO.SelectedIndex;
-            if (providerIndex < 0)
+            _refreshGeoProviders?.Invoke();
+            var provider = comboGEO.SelectedItem as GeoProvider;
+            if (provider == null)
             {
                 ShowInputTip("请先在“位置”中选择一个查询接口");
                 return;
@@ -346,70 +348,93 @@ namespace NetInfoCheckerX
             _gridRows.Clear();
             dataGridView1.Rows.Clear();
 
-            foreach (string ip in addresses)
-            {
-                string localGeo = Trace.ResolveSharedLocalGeo(ip);
-                if (string.IsNullOrWhiteSpace(localGeo)) localGeo = "未知";
-
-                int index = dataGridView1.Rows.Add(dataGridView1.Rows.Count + 1, ip, localGeo);
-                _gridRows[ip] = dataGridView1.Rows[index];
-            }
-            FitIpColumnWidth();
-
+            List<string> addresses = input.Addresses;
             _geoTotal = addresses.Count;
             _geoDone = 0;
-            SetStatus(invalidCount > 0
-                ? $"共 {addresses.Count} 个IP，忽略 {invalidCount} 个无效项"
-                : $"共 {addresses.Count} 个IP");
-
-            bool onlineEnabled = providerIndex > 0 &&
-                providerIndex < Api2.GeoCN_Providers.Count;
-            if (!onlineEnabled)
-            {
-                _geoDone = _geoTotal;
-                SetStatus($"查询完毕(本地库，共 {_geoTotal} 个IP)");
-                return;
-            }
+            bool onlineEnabled = !provider.IsLocalDatabase;
+            string countText = input.InvalidCount > 0
+                ? $"共 {addresses.Count} 个IP，忽略 {input.InvalidCount} 个无效项"
+                : $"共 {addresses.Count} 个IP";
+            SetStatus($"正在读取本地库 ({countText})");
 
             var cts = new CancellationTokenSource();
             lock (_runLock) { _runCts = cts; }
             CancellationToken token = cts.Token;
 
-            IDisposable usageScope = GeoProvider.BeginUsageCountScope();
             try
             {
-                // 保留地址（内网、回环等）本地库已有结论，不再走在线接口。
                 var onlineIps = new List<string>();
-                foreach (string ip in addresses)
+                int widest = TextRenderer.MeasureText(coIP.HeaderText, dataGridView1.Font).Width;
+                for (int start = 0; start < addresses.Count; start += LocalLookupBatchSize)
                 {
-                    if (string.IsNullOrEmpty(IanaReservedIP.Check(ip)))
-                        onlineIps.Add(ip);
+                    int count = Math.Min(LocalLookupBatchSize, addresses.Count - start);
+                    int offset = start;
+                    var batch = await Task.Run(() =>
+                    {
+                        var results = new (string Ip, string Location, bool QueryOnline)[count];
+                        for (int i = 0; i < count; i++)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            string ip = addresses[offset + i];
+                            string location = Trace.ResolveSharedLocalGeo(ip);
+                            results[i] = (ip, location, onlineEnabled && string.IsNullOrEmpty(IanaReservedIP.Check(ip)));
+                        }
+                        return results;
+                    }, token);
+                    if (token.IsCancellationRequested || IsDisposed || Disposing || runId != _runId) return;
+
+                    foreach (var item in batch)
+                    {
+                        int index = dataGridView1.Rows.Add(dataGridView1.Rows.Count + 1, item.Ip,
+                            string.IsNullOrWhiteSpace(item.Location) ? "未知" : item.Location);
+                        _gridRows[item.Ip] = dataGridView1.Rows[index];
+                        widest = Math.Max(widest, TextRenderer.MeasureText(item.Ip, dataGridView1.Font).Width);
+                        if (item.QueryOnline) onlineIps.Add(item.Ip);
+                    }
+                    FitIpColumnWidth(widest);
+                    SetStatus($"正在读取本地库 {start + count}/{addresses.Count} ({countText})");
+                    if (start + count < addresses.Count) await Task.Yield();
+                }
+                if (!onlineEnabled)
+                {
+                    _geoDone = _geoTotal;
+                    SetStatus($"查询完毕(本地库，共 {_geoTotal} 个IP)");
+                    return;
                 }
 
-                _geoDone = _geoTotal - onlineIps.Count;
-                UpdateRunningTip(runId);
-
-                var geoTasks = new List<Task>();
-                foreach (string ip in onlineIps)
-                    geoTasks.Add(UpdateGeoAsync(ip, _gridRows[ip], providerIndex,
-                        token, runId));
-
-                try
+                using (GeoProvider.BeginUsageCountScope())
                 {
+                    _geoDone = _geoTotal - onlineIps.Count;
+                    UpdateRunningTip(runId);
+
+                    // 工作循环都在窗体线程领取下一项；跨轮次的总并发仍由信号量限制。
+                    int nextIndex = 0;
+                    async Task QueryRemainingAsync()
+                    {
+                        while (!token.IsCancellationRequested && nextIndex < onlineIps.Count)
+                        {
+                            string ip = onlineIps[nextIndex++];
+                            await UpdateGeoAsync(ip, _gridRows[ip], provider, token, runId);
+                        }
+                    }
+
+                    var geoTasks = new Task[Math.Min(MaxConcurrentGeoQueries, onlineIps.Count)];
+                    for (int i = 0; i < geoTasks.Length; i++)
+                        geoTasks[i] = QueryRemainingAsync();
+
                     await Task.WhenAll(geoTasks);
                 }
-                catch (OperationCanceledException)
-                {
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine("[FindIPs-GEO] " + ex.Message);
-                    if (runId == _runId && !IsDisposed) SetStatus("查询出错");
-                }
+                if (!token.IsCancellationRequested && runId == _runId && !IsDisposed)
+                    SetStatus($"查询完毕(共 {_geoTotal} 个IP)");
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[FindIPs-GEO] " + ex.Message);
+                if (runId == _runId && !IsDisposed) SetStatus("查询出错");
             }
             finally
             {
-                usageScope.Dispose();
                 lock (_runLock)
                 {
                     if (ReferenceEquals(_runCts, cts)) _runCts = null;
@@ -417,8 +442,6 @@ namespace NetInfoCheckerX
                 cts.Dispose();
             }
 
-            if (runId == _runId && !IsDisposed)
-                SetStatus($"查询完毕(共 {_geoTotal} 个IP)");
         }
 
         private void CancelCurrentQuery()
@@ -431,7 +454,7 @@ namespace NetInfoCheckerX
             }
         }
 
-        private async Task UpdateGeoAsync(string ip, DataGridViewRow row, int providerIndex,
+        private async Task UpdateGeoAsync(string ip, DataGridViewRow row, GeoProvider provider,
             CancellationToken token, int runId)
         {
             bool entered = false;
@@ -441,7 +464,7 @@ namespace NetInfoCheckerX
                 entered = true;
 
                 string location = await Trace.ResolveSharedGeoAsync(
-                    providerIndex, ip, token);
+                    provider, ip, token);
                 if (token.IsCancellationRequested) return;
 
                 if (!IsDisposed && runId == _runId &&
