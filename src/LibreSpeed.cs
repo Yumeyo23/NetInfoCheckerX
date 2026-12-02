@@ -2,10 +2,12 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -13,6 +15,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using EmbedIO;
 using EmbedIO.Actions;
+using QRCoder;
 
 namespace NetInfoCheckerX
 {
@@ -27,9 +30,12 @@ namespace NetInfoCheckerX
 
         private WebServer _server;
         private bool _isServerRunning = false;
-        private const int GarbageChunksPerResponse = 500;
         private const int DefaultDownloadChunkMegabytes = 2;
-        private static readonly byte[] SharedBuffer = CreateRandomBuffer(4 * 1024 * 1024);
+        private const int MaxDownloadChunkMegabytes = 8;
+        private const int MaxConcurrentTransfers = 32;
+        private const int DownloadBlocksPerStream = 500;
+        private const int MaxStreamResponseBytes = 1024 * 1024 * 1024;
+        private static readonly byte[] SharedBuffer = CreateRandomBuffer(MaxDownloadChunkMegabytes * 1024 * 1024);
         private static readonly long ActiveClientTimeoutTicks = TimeSpan.FromSeconds(5).Ticks;
         private string _dlcFolder = null;
         private readonly ConcurrentDictionary<string, long> _activeClients = new ConcurrentDictionary<string, long>();
@@ -38,7 +44,6 @@ namespace NetInfoCheckerX
         private long _bytesSent;
         private long _lastBytesReceived;
         private long _lastBytesSent;
-        private string _testLinksText = "";
         private ContextMenuStrip _statusContextMenu;
 
         private static byte[] CreateRandomBuffer(int size)
@@ -90,13 +95,13 @@ namespace NetInfoCheckerX
             copySelected.Click += (sender, e) =>
             {
                 if (!string.IsNullOrEmpty(lblStatus.SelectedText))
-                    Clipboard.SetText(lblStatus.SelectedText);
+                    ClipboardHelper.TrySetText(lblStatus.SelectedText);
             };
             ToolStripMenuItem copyAll = new ToolStripMenuItem("复制全部");
             copyAll.Click += (sender, e) =>
             {
                 if (!string.IsNullOrEmpty(lblStatus.Text))
-                    Clipboard.SetText(lblStatus.Text);
+                    ClipboardHelper.TrySetText(lblStatus.Text);
             };
             _statusContextMenu.Items.Add(copySelected);
             _statusContextMenu.Items.Add(copyAll);
@@ -157,10 +162,11 @@ namespace NetInfoCheckerX
                     }
                 }
 
-                else if (ctrl.Name == "lblStatus")
+                else if (ctrl is RichTextBox statusBox)
                 {
-                    ctrl.ForeColor = baseContrastColor;
-                    ctrl.BackColor = Color.Transparent;
+                    statusBox.ForeColor = baseContrastColor;
+                    statusBox.BackColor = textBack;
+                    statusBox.BorderStyle = isLight ? BorderStyle.Fixed3D : BorderStyle.FixedSingle;
                 }
             }
 
@@ -256,9 +262,29 @@ namespace NetInfoCheckerX
             EnsureSelectedNICValid();
         }
 
+        [DllImport("user32.dll")]
+        public static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll")]
+        public static extern bool SendMessage(IntPtr hwnd, int wMsg, int wParam, int lParam);
+
+        private const int WM_SYSCOMMAND = 0x0112;
+        private const int SC_MOVE = 0xF010;
+        private const int HTCAPTION = 0x0002;
+
+        private void MyMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                ReleaseCapture();
+                SendMessage(this.Handle, WM_SYSCOMMAND, SC_MOVE + HTCAPTION, 0);
+            }
+        }
         private void LibreSpeed_Load(object sender, EventArgs e)
         {
             this.MinimumSize = this.Size;
+            this.MouseDown += MyMouseDown;
+            pictureBox1.MouseDown += MyMouseDown;
             _ = ApplyLibreThemeAsync();
             comboServer.DropDownStyle = ComboBoxStyle.DropDown;
 
@@ -307,11 +333,8 @@ namespace NetInfoCheckerX
                 comboServer.Enabled = false;
                 txtPort.Enabled = false;
 
-                if (lblStatus != null)
-                {
-                    _testLinksText = BuildTestLinks(selectedValue, portInt);
-                    UpdateStatus(0, 0);
-                }
+                lblStatus.SetAddresses(FormatStatus(0, 0), "已绑定到下列网卡，可在浏览器中发起测试：",
+                    GetTestEndpoints(selectedValue, portInt), ShowAddressQr);
             }
             catch (Exception ex)
             {
@@ -336,7 +359,6 @@ namespace NetInfoCheckerX
                 _server = null;
                 _isServerRunning = false;
                 _activeClients.Clear();
-                _testLinksText = "";
                 btnStart.Text = "开启";
                 lblStatus.Text = "服务已停止" + DlcSuffix;
                 comboServer.Enabled = true;
@@ -371,20 +393,19 @@ namespace NetInfoCheckerX
             long sendRate = Math.Max(0, sent - _lastBytesSent);
             _lastBytesReceived = received;
             _lastBytesSent = sent;
-            UpdateStatus(sendRate, receiveRate);
+            lblStatus.UpdateStatus(FormatStatus(sendRate, receiveRate));
         }
 
-        private void UpdateStatus(long sendRate, long receiveRate)
+        private string FormatStatus(long sendRate, long receiveRate)
         {
-            lblStatus.Text = string.Format(
-                "在线客户端：{0}    ↑ {1}/s    ↓ {2}/s\r\n{3}",
+            return string.Format(
+                "在线客户端：{0}    ↑ {1}/s    ↓ {2}/s",
                 _activeClients.Count,
                 FormatRate(sendRate),
-                FormatRate(receiveRate),
-                _testLinksText);
+                FormatRate(receiveRate));
         }
 
-        private string BuildTestLinks(string selectedAddress, int port)
+        private List<string> GetTestEndpoints(string selectedAddress, int port)
         {
             var endpoints = new List<string>();
             var uniqueEndpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -404,10 +425,87 @@ namespace NetInfoCheckerX
                     AddTestEndpoint(address, port, endpoints, uniqueEndpoints);
             }
 
-            string linkList = endpoints.Count > 0
-                ? string.Join(Environment.NewLine, endpoints)
-                : "未找到可用的网卡 IP 地址。";
-            return "已绑定到下列网卡，可在浏览器中发起测试：" + Environment.NewLine + linkList;
+            return endpoints;
+        }
+
+        private void ShowAddressQr(string endpoint)
+        {
+            if (!_isServerRunning) return;
+            if (!FeatureFiles.Require(this, "测试地址二维码", "QRCoder.dll")) return;
+            DisplayAddressQr(endpoint);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private void DisplayAddressQr(string endpoint)
+        {
+            string url = "http://" + endpoint + "/";
+            bool isLight = Global.isThemelight;
+            try
+            {
+                using (var data = QRCodeGenerator.GenerateQrCode(url, QRCodeGenerator.ECCLevel.M))
+                using (var qr = new QRCode(data))
+                using (Bitmap image = qr.GetGraphic(1))
+                using (var font = new Font("微软雅黑", 9F))
+                using (var dialog = new Form
+                {
+                    Text = "LibreSpeed 测试二维码",
+                    Icon = Properties.Resources.WindowIcon,
+                    StartPosition = FormStartPosition.CenterParent,
+                    FormBorderStyle = FormBorderStyle.FixedDialog,
+                    MaximizeBox = false,
+                    MinimizeBox = false,
+                    ShowInTaskbar = false,
+                    BackColor = isLight ? Global.themeLight : Global.themeBlack,
+                    ForeColor = isLight ? Color.Black : Color.White,
+                    Font = font
+                })
+                {
+                    dialog.SuspendLayout();
+                    dialog.ClientSize = new Size(360, 322);
+                    dialog.AutoScaleDimensions = new SizeF(96F, 96F);
+                    dialog.AutoScaleMode = AutoScaleMode.Dpi;
+
+                    var qrView = new Panel { Dock = DockStyle.Fill };
+                    qrView.Paint += (sender, args) =>
+                    {
+                        // Draw each QR module using a whole number of screen pixels.
+                        int margin = 12 * qrView.DeviceDpi / 96;
+                        int available = Math.Min(qrView.ClientSize.Width, qrView.ClientSize.Height) - 2 * margin;
+                        int size = available / image.Width * image.Width;
+                        if (size <= 0) return;
+                        var bounds = new Rectangle((qrView.ClientSize.Width - size) / 2,
+                            (qrView.ClientSize.Height - size) / 2, size, size);
+                        args.Graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+                        args.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
+                        args.Graphics.DrawImage(image, bounds, 0, 0, image.Width, image.Height, GraphicsUnit.Pixel);
+                    };
+                    qrView.Resize += (sender, args) => qrView.Invalidate();
+                    dialog.Controls.Add(qrView);
+                    dialog.Controls.Add(new Label
+                    {
+                        Dock = DockStyle.Bottom,
+                        Height = 48,
+                        Padding = new Padding(8, 0, 8, 6),
+                        TextAlign = ContentAlignment.MiddleCenter,
+                        Text = url
+                    });
+                    dialog.Controls.Add(new Label
+                    {
+                        Dock = DockStyle.Top,
+                        Height = 32,
+                        ForeColor = isLight ? Global.Yumeyo : Global.Yumeyo2,
+                        TextAlign = ContentAlignment.MiddleCenter,
+                        Text = "用手机扫码打开测试页面"
+                    });
+                    dialog.ResumeLayout(true);
+                    dialog.ShowDialog(this);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "无法生成二维码：" + ex.Message, "LibreSpeed",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         private static void AddTestEndpoint(IPAddress address, int port, List<string> endpoints, HashSet<string> uniqueEndpoints)
@@ -432,7 +530,8 @@ namespace NetInfoCheckerX
         {
             byte[] buffer = new byte[81920];
             int count;
-            while ((count = await ctx.Request.InputStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+            while (!ctx.CancellationToken.IsCancellationRequested &&
+                   (count = await ctx.Request.InputStream.ReadAsync(buffer, 0, buffer.Length, ctx.CancellationToken)) > 0)
             {
                 Interlocked.Add(ref _bytesReceived, count);
                 RecordClientActivity(ctx);
@@ -443,7 +542,7 @@ namespace NetInfoCheckerX
         {
             int megabytes;
             string value = ctx.Request.QueryString["ckSize"];
-            if (!int.TryParse(value, out megabytes) || (megabytes != 1 && megabytes != 2 && megabytes != 4))
+            if (!int.TryParse(value, out megabytes) || megabytes < 1 || megabytes > MaxDownloadChunkMegabytes)
                 megabytes = DefaultDownloadChunkMegabytes;
             return megabytes * 1024 * 1024;
         }
@@ -483,6 +582,7 @@ namespace NetInfoCheckerX
             else
                 url = $"http://{ip}:{port}/";
 
+            var transferSlots = new SemaphoreSlim(MaxConcurrentTransfers);
             var server = new WebServer(o => o
                     .WithUrlPrefix(url)
                     .WithMode(HttpListenerMode.EmbedIO))
@@ -503,7 +603,15 @@ namespace NetInfoCheckerX
                     SetNoCacheHeaders(ctx);
                     if (ctx.Request.HttpMethod == "POST")
                     {
-                        await CopyUploadAsync(ctx);
+                        if (!transferSlots.Wait(0))
+                        {
+                            ctx.Response.StatusCode = 503;
+                            return;
+                        }
+
+                        try { await CopyUploadAsync(ctx); }
+                        catch (OperationCanceledException) when (ctx.CancellationToken.IsCancellationRequested) { return; }
+                        finally { transferSlots.Release(); }
                     }
                     await ctx.SendStringAsync("", "text/plain", Encoding.UTF8);
                 }))
@@ -512,23 +620,35 @@ namespace NetInfoCheckerX
                     RecordClientActivity(ctx);
                     ctx.Response.Headers.Add("Access-Control-Allow-Origin", "*");
                     SetNoCacheHeaders(ctx);
-                    ctx.Response.ContentType = "application/octet-stream";
-                    ctx.Response.SendChunked = true;
-                    int chunkSize = GetDownloadChunkSize(ctx);
+                    if (!transferSlots.Wait(0))
+                    {
+                        ctx.Response.StatusCode = 503;
+                        return;
+                    }
 
                     try
                     {
-                        for (int i = 0; i < GarbageChunksPerResponse; i++)
+                        ctx.Response.ContentType = "application/octet-stream";
+                        ctx.Response.SendChunked = true;
+                        int blockSize = GetDownloadChunkSize(ctx);
+                        int remaining = ctx.Request.QueryString["stream"] == "1"
+                            ? (int)Math.Min((long)blockSize * DownloadBlocksPerStream, MaxStreamResponseBytes)
+                            : blockSize;
+                        var cancellationToken = ctx.CancellationToken;
+                        while (remaining > 0 && !cancellationToken.IsCancellationRequested)
                         {
-                            if (ctx.CancellationToken.IsCancellationRequested) break;
-                            await ctx.Response.OutputStream.WriteAsync(SharedBuffer, 0, chunkSize);
-                            Interlocked.Add(ref _bytesSent, chunkSize);
+                            int count = Math.Min(remaining, blockSize);
+                            await ctx.Response.OutputStream.WriteAsync(SharedBuffer, 0, count, cancellationToken);
+                            remaining -= count;
+                            Interlocked.Add(ref _bytesSent, count);
                             RecordClientActivity(ctx);
                         }
                     }
+                    catch (OperationCanceledException) when (ctx.CancellationToken.IsCancellationRequested) { }
                     catch (IOException) { }
                     catch (HttpListenerException) { }
                     catch (ObjectDisposedException) { }
+                    finally { transferSlots.Release(); }
                 }));
 
             if (_dlcFolder != null)
