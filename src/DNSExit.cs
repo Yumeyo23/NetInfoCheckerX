@@ -42,7 +42,7 @@ namespace NetInfoCheckerX
         private bool _unlimitedTime;
         private int _totalSeconds;
         private int _requestTimeoutMs;
-        private int _geoProviderIndex;
+        private GeoProvider _geoProvider;
         private IPAddress _bindIp;
         private bool _forceIPv4;
         private bool _forceIPv6;
@@ -95,7 +95,8 @@ namespace NetInfoCheckerX
             RefreshNicList();
             this.MouseDown += MyMouseDown;
             pictureBox1.MouseDown += MyMouseDown;
-            _geoProviderIndex = ReadGeoProviderIndex();
+            Api2.ReloadIfChanged();
+            _geoProvider = Api2.ReadConfiguredOnlineProvider(IniSection, "DNSExitGEO", IniPath);
             Text = BaseTitle;
             ApplyDNSExitTheme();
             UpdateWindowsDnsPolicyButton();
@@ -389,20 +390,6 @@ namespace NetInfoCheckerX
             return false;
         }
 
-        private int ReadGeoProviderIndex()
-        {
-            try
-            {
-                var value = new StringBuilder(16);
-                IniFileHelper.GetPrivateProfileString(IniSection, "DNSExitGEO", "0",
-                    value, value.Capacity, IniPath);
-                if (int.TryParse(value.ToString(), out int index) && index >= 0 &&
-                    index < Api2.GeoCN_Providers.Count)
-                    return index;
-            }
-            catch { }
-            return 0;
-        }
 
         private bool TryReadSettings(out int totalSeconds)
         {
@@ -449,7 +436,8 @@ namespace NetInfoCheckerX
             dataGridView1.Rows.Clear();
             _rows.Clear();
             _geoTasks.Clear();
-            _geoProviderIndex = ReadGeoProviderIndex();
+            Api2.ReloadIfChanged();
+            _geoProvider = Api2.ReadConfiguredOnlineProvider(IniSection, "DNSExitGEO", IniPath);
             _testCts = new CancellationTokenSource();
             _geoCts = new CancellationTokenSource();
             _totalSeconds = totalSeconds;
@@ -734,7 +722,7 @@ namespace NetInfoCheckerX
 
         private static int _dnsQueryId = Environment.TickCount;
 
-        private static byte[] BuildDnsQuery(string host, AddressFamily family, ushort queryId)
+        internal static byte[] BuildDnsQuery(string host, AddressFamily family, ushort queryId)
         {
             var packet = new List<byte>
             {
@@ -760,7 +748,7 @@ namespace NetInfoCheckerX
             return packet.ToArray();
         }
 
-        private static IPAddress ParseDnsAddress(byte[] response, int length,
+        internal static IPAddress ParseDnsAddress(byte[] response, int length,
             ushort queryId, AddressFamily family)
         {
             if (response == null || length < 12 ||
@@ -969,8 +957,7 @@ namespace NetInfoCheckerX
             int index = dataGridView1.Rows.Add(_rows.Count + 1, ip, localLocation, source);
             DataGridViewRow row = dataGridView1.Rows[index];
             _rows[ip] = row;
-            if (_geoProviderIndex > 0 &&
-                _geoProviderIndex < Api2.GeoCN_Providers.Count &&
+            if (_geoProvider != null &&
                 string.IsNullOrEmpty(IanaReservedIP.Check(ip)))
             {
                 CancellationToken geoToken = _geoCts == null
@@ -997,7 +984,7 @@ namespace NetInfoCheckerX
                 await _geoSemaphore.WaitAsync(token);
                 entered = true;
                 string location = await Trace.ResolveSharedGeoAsync(
-                    _geoProviderIndex, ip, token);
+                    _geoProvider, ip, token);
                 if (!IsDisposed && row.DataGridView != null)
                     row.Cells[colGEO.Name].Value = string.IsNullOrWhiteSpace(location)
                         ? "未知" : location;
