@@ -26,6 +26,9 @@ namespace NetInfoCheckerX
         private bool _autoScroll = true;
         private double _lastSetXMin;
         private double _lastSetXMax;
+        private bool _viewportRequested;
+        private bool _fitAll;
+        private int _lastPlotWidth;
         private float _dpiScale = 1F;
         private string _target = "";
         private const double DisplayWindowSeconds = 10; //自动滚动显示秒
@@ -43,9 +46,12 @@ namespace NetInfoCheckerX
         public UDPGameTestChart()
         {
             InitializeComponent();
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-            _plot.MouseDoubleClick += (s, e) => { _autoScroll = true; };
+            _plot.MouseDoubleClick += (s, e) => SetViewport(false);
+            _plot.MouseClick += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Middle) SetViewport(true);
+            };
             ConfigurePlotStyle();
             DrawThresholdLines();
             _plot.Refresh();
@@ -71,7 +77,7 @@ namespace NetInfoCheckerX
                 }
             });
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("缩放至适应数据", null, (s, e) => _plot.Plot.AxisAuto());
+            menu.Items.Add("缩放至适应数据", null, (s, e) => SetViewport(true));
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("操作帮助", null, (s, e) =>
                 MessageBox.Show("左键拖拽：平移\n右键拖拽：框选缩放\n滚轮：缩放\n中键：适应数据\n双击：恢复自动滚动\n最小化：暂停绘制",
@@ -87,6 +93,8 @@ namespace NetInfoCheckerX
                 ClearDataLocked();
                 _dirty = false;
                 _autoScroll = true;
+                _viewportRequested = true;
+                _fitAll = false;
             }
             Text = string.Format("延迟测试-UDP游戏模拟 统计图 ✧ NICX - {0} [负载{1}/缓冲{2}tick]",
                 target, load, bufferTicks);
@@ -172,6 +180,16 @@ namespace NetInfoCheckerX
             }
         }
 
+        private void SetViewport(bool fitAll)
+        {
+            lock (_sync)
+            {
+                _autoScroll = !fitAll;
+                _fitAll = fitAll;
+                _viewportRequested = true;
+            }
+        }
+
         private void RefreshChart()
         {
             if (WindowState == FormWindowState.Minimized)
@@ -180,70 +198,67 @@ namespace NetInfoCheckerX
                 return;
             }
 
-            double[] times, delays, up, down, upEvents, downEvents;
-            bool showDelay, showUp, showDown, showEvents, autoScroll;
+            Plot plot = _plot.Plot;
+            AxisLimits limits = plot.GetAxisLimits();
+            (double[] X, double[] Y) delays = default, up = default, down = default;
+            double[] upEvents = null, downEvents = null;
+            double xMin, xMax;
+            int width = Math.Max(1, _plot.ClientSize.Width);
             lock (_sync)
             {
-                if (!_dirty || _times.Count == 0) return;
+                if (_times.Count == 0) return;
+                bool moved = _lastSetXMax > _lastSetXMin &&
+                    (Math.Abs(limits.XMin - _lastSetXMin) > 1e-8 ||
+                     Math.Abs(limits.XMax - _lastSetXMax) > 1e-8);
+                if (!_dirty && !moved && !_viewportRequested && width == _lastPlotWidth) return;
+                if (moved && !_viewportRequested) _autoScroll = false;
+
+                double elapsed = _times[_times.Count - 1];
+                xMax = _autoScroll ? elapsed + AutoScrollMarginSeconds : limits.XMax;
+                xMin = _autoScroll ? Math.Max(0, xMax - DisplayWindowSeconds) : limits.XMin;
+                if (_fitAll)
+                {
+                    xMin = _times[0];
+                    xMax = Math.Max(xMin + 0.001, elapsed);
+                }
+
+                if (_showDelay) delays = ChartViewport.Sample(_times, _delays, xMin, xMax, width);
+                if (_showUpJitter) up = ChartViewport.Sample(_times, _upJitters, xMin, xMax, width);
+                if (_showDownJitter) down = ChartViewport.Sample(_times, _downJitters, xMin, xMax, width);
+                if (_showEvents)
+                {
+                    upEvents = ChartViewport.Events(_upEvents, xMin, xMax);
+                    downEvents = ChartViewport.Events(_downEvents, xMin, xMax);
+                }
                 _dirty = false;
-                times = _times.ToArray();
-                delays = _delays.ToArray();
-                up = _upJitters.ToArray();
-                down = _downJitters.ToArray();
-                upEvents = _upEvents.ToArray();
-                downEvents = _downEvents.ToArray();
-                showDelay = _showDelay;
-                showUp = _showUpJitter;
-                showDown = _showDownJitter;
-                showEvents = _showEvents;
-                autoScroll = _autoScroll;
+                _viewportRequested = _fitAll = false;
+                _lastPlotWidth = width;
             }
 
-            Plot plot = _plot.Plot;
-            AxisLimits currentLimits = plot.GetAxisLimits();
-            if (_lastSetXMax > 0 && autoScroll &&
-                (Math.Abs(currentLimits.XMin - _lastSetXMin) > .5 || Math.Abs(currentLimits.XMax - _lastSetXMax) > .5))
-            {
-                autoScroll = false;
-                _autoScroll = false;
-            }
-
-            //主要线段颜色设置
             plot.Clear();
             DrawThresholdLines();
-            if (showDelay) plot.AddScatter(times, delays, Color.Cyan, lineWidth: 1, markerSize: times.Length <= 200 ? 3 : 0, label: "当前延迟");
-            if (showUp) plot.AddScatter(times, up, Color.LightGreen, lineWidth: 1, markerSize: 0, label: "上行抖动");
-            if (showDown) plot.AddScatter(times, down, Color.Orange, lineWidth: 1, markerSize: 0, label: "下行抖动");
-            if (showEvents)
+            double visibleMax = 10;
+            bool hasSeries = false;
+            void DrawSeries((double[] X, double[] Y) series, Color color, string label, bool markers)
+            {
+                if (series.X == null || series.X.Length == 0) return;
+                plot.AddScatter(series.X, series.Y, color, lineWidth: 1,
+                    markerSize: markers && series.X.Length <= 200 ? 3 : 0, label: label);
+                hasSeries = true;
+                for (int i = 0; i < series.X.Length; i++)
+                    if (series.X[i] >= xMin && series.X[i] <= xMax && series.Y[i] > visibleMax)
+                        visibleMax = series.Y[i];
+            }
+            DrawSeries(delays, Color.Cyan, "当前延迟", true);
+            DrawSeries(up, Color.LightGreen, "上行抖动", false);
+            DrawSeries(down, Color.Orange, "下行抖动", false);
+            if (upEvents != null)
             {
                 foreach (double x in upEvents) plot.AddVerticalLine(x, Color.OrangeRed, width: 2, style: LineStyle.Dot);
                 foreach (double x in downEvents) plot.AddVerticalLine(x, Color.HotPink, width: 2, style: LineStyle.Dot);
             }
-            if (showDelay || showUp || showDown) plot.Legend(location: Alignment.UpperRight);
+            if (hasSeries) plot.Legend(location: Alignment.UpperRight);
 
-            double elapsed = times[times.Length - 1];
-            double xMin;
-            double xMax;
-            if (autoScroll)
-            {
-                xMax = elapsed + AutoScrollMarginSeconds;
-                xMin = Math.Max(0, xMax - DisplayWindowSeconds);
-            }
-            else
-            {
-                xMin = currentLimits.XMin;
-                xMax = currentLimits.XMax;
-                if (elapsed > 0 && xMax >= elapsed + AutoScrollMarginSeconds) _autoScroll = true;
-            }
-
-            double visibleMax = 10;
-            for (int i = 0; i < times.Length; i++)
-            {
-                if (times[i] < xMin - .5 || times[i] > xMax + .5) continue;
-                if (showDelay) visibleMax = Math.Max(visibleMax, delays[i]);
-                if (showUp) visibleMax = Math.Max(visibleMax, up[i]);
-                if (showDown) visibleMax = Math.Max(visibleMax, down[i]);
-            }
             plot.SetAxisLimits(xMin, xMax, 0, Math.Max(20, visibleMax * 1.15));
             _lastSetXMin = xMin;
             _lastSetXMax = xMax;
