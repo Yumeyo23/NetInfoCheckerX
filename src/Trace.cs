@@ -16,7 +16,6 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using IP2Region.Net.XDB;
 
 
 namespace NetInfoCheckerX
@@ -42,13 +41,23 @@ namespace NetInfoCheckerX
         private ushort _instanceIdentifier;
         private int _udpProbeSequence = Environment.TickCount & 0xFFFF;
         private ConcurrentDictionary<string, string> _geoCache = new ConcurrentDictionary<string, string>();
-        private int _activeGeoOnlineIndex = 0;
+        private GeoProvider _activeGeoProvider;
         // 在线归属地会话缓存：按“API + IP”隔离，在整个进程生命周期内共享。
         // 文件只是本次启动的落盘镜像；实际读取优先走内存，程序退出时删除。
         private static readonly ConcurrentDictionary<string, string> TraceGeoSessionCache =
             new ConcurrentDictionary<string, string>();
-        private static readonly ConcurrentDictionary<string, SemaphoreSlim> TraceGeoSessionGates =
-            new ConcurrentDictionary<string, SemaphoreSlim>();
+        private static readonly object TraceGeoSessionGateLock = new object();
+        private static readonly Dictionary<string, TraceGeoSessionGate> TraceGeoSessionGates =
+            new Dictionary<string, TraceGeoSessionGate>(StringComparer.Ordinal);
+
+        private sealed class TraceGeoSessionGate
+        {
+            internal readonly SemaphoreSlim Semaphore = new SemaphoreSlim(1, 1);
+            internal readonly string Key;
+            internal int References;
+
+            internal TraceGeoSessionGate(string key) { Key = key; }
+        }
         private static readonly object TraceGeoSessionFileSync = new object();
         private static readonly Encoding TraceGeoSessionFileEncoding = new UTF8Encoding(false);
         private static int _traceGeoSessionCacheInitialized;
@@ -182,8 +191,6 @@ namespace NetInfoCheckerX
         private const string IniSection = "Trace";
 
         // ip2region v4 搜索器（仅 IPv4）
-        private Searcher _ip2regionSearcherV4;
-        private Searcher _ip2regionSearcherV6;
 
         public Trace()
         {
@@ -257,7 +264,6 @@ namespace NetInfoCheckerX
                 return;
 
             TraceGeoSessionCache.Clear();
-            TraceGeoSessionGates.Clear();
             lock (TraceGeoSessionFileSync)
             {
                 try
@@ -277,7 +283,7 @@ namespace NetInfoCheckerX
             string normalizedIp = IPAddress.TryParse(ip, out IPAddress parsed)
                 ? parsed.ToString()
                 : (ip ?? string.Empty).Trim();
-            return provider.ID + "\u001f" + (provider.Name ?? string.Empty) +
+            return provider.ConfigurationIdentity.ToString("N") +
                 "\u001f" + normalizedIp;
         }
 
@@ -291,10 +297,28 @@ namespace NetInfoCheckerX
                 !string.IsNullOrWhiteSpace(result);
         }
 
-        private static SemaphoreSlim GetTraceGeoSessionGate(GeoProvider provider, string ip)
+        private static TraceGeoSessionGate GetTraceGeoSessionGate(GeoProvider provider, string ip)
         {
             string key = BuildTraceGeoSessionKey(provider, ip);
-            return TraceGeoSessionGates.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+            lock (TraceGeoSessionGateLock)
+            {
+                if (!TraceGeoSessionGates.TryGetValue(key, out TraceGeoSessionGate gate))
+                    TraceGeoSessionGates.Add(key, gate = new TraceGeoSessionGate(key));
+                gate.References++;
+                return gate;
+            }
+        }
+
+        private static void ReleaseTraceGeoSessionGate(TraceGeoSessionGate gate, bool entered)
+        {
+            if (entered) gate.Semaphore.Release();
+            lock (TraceGeoSessionGateLock)
+            {
+                // 持有者和排队者都计入引用，避免同一个键出现两把锁。
+                if (--gate.References != 0) return;
+                TraceGeoSessionGates.Remove(gate.Key);
+                gate.Semaphore.Dispose();
+            }
         }
 
         private static void CacheTraceGeoSessionResult(GeoProvider provider, string ip,
@@ -680,18 +704,12 @@ namespace NetInfoCheckerX
             comboLocalEnd.Items.Add(":: (IPv6 Any)");
             comboLocalEnd.Items.Add("系统默认 (ICMP兼容模式)");
             if (comboLocalEnd.Items.Count > 0) comboLocalEnd.SelectedIndex = 0;
-            // 窗口载入时立即检查 Trace 相关依赖，让用户在开测前了解降级风险。
-            CheckWinDivertDependencies();
             AppendColorText("✧ 正在检查系统环境，请稍候... ✧\n", Color.White, true);
 
-            // 2. 后台初始化 IP 数据库和防火墙状态
+            // 2. 后台读取防火墙状态。归属地数据库由 Api2 在查询时打开。
             string startupPreparationMessage = await Task.Run(() =>
             {
                 var messages = new List<string>();
-                string databaseMessage = InitIp2Region();
-                if (!string.IsNullOrWhiteSpace(databaseMessage))
-                    messages.Add(databaseMessage);
-
                 try
                 {
                     initialFirewallOn = _lastFwStatus = IsFirewallEnabled();
@@ -705,14 +723,7 @@ namespace NetInfoCheckerX
                 return string.Join(Environment.NewLine, messages);
             });
 
-            if (IsDisposed || Disposing)
-            {
-                try { _ip2regionSearcherV4?.Dispose(); } catch { }
-                try { _ip2regionSearcherV6?.Dispose(); } catch { }
-                _ip2regionSearcherV4 = null;
-                _ip2regionSearcherV6 = null;
-                return;
-            }
+            if (IsDisposed || Disposing) return;
 
             if (!string.IsNullOrWhiteSpace(startupPreparationMessage))
                 AppendColorText(startupPreparationMessage, Global.Yumeyo2, true);
@@ -744,146 +755,6 @@ namespace NetInfoCheckerX
             CloudControl.ApplyDevTitle(this);
             LoadSettings();
             CloudControl.UsedTimesCounter("TracePP");
-        }
-        private string InitIp2Region()
-        {
-            var messages = new List<string>();
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string v4Path = GetIp2RegionDatabasePath(
-                baseDir, "ip2region_v4.xdb", "ip2region.v4.xdb");
-            string v6Path = GetIp2RegionDatabasePath(
-                baseDir, "ip2region_v6.xdb", "ip2region.v6.xdb");
-
-            if (File.Exists(v4Path))
-            {
-                try
-                {
-                    _ip2regionSearcherV4 = new Searcher(CachePolicy.Content, v4Path);
-                }
-                catch (Exception ex)
-                {
-                    messages.Add(Path.GetFileName(v4Path) + " 初始化失败：" + ex.Message);
-                }
-            }
-            else
-            {
-                messages.Add("ip2region_v4.xdb 未找到");
-            }
-
-            if (File.Exists(v6Path))
-            {
-                try
-                {
-                    _ip2regionSearcherV6 = new Searcher(CachePolicy.Content, v6Path);
-                }
-                catch (Exception ex)
-                {
-                    messages.Add(Path.GetFileName(v6Path) + " 初始化失败：" + ex.Message);
-                }
-            }
-            else
-            {
-                messages.Add("ip2region_v6.xdb 未找到");
-            }
-
-            return string.Join(Environment.NewLine, messages);
-        }
-
-        private static string GetIp2RegionDatabasePath(
-            string baseDir, string currentFileName, string previousFileName)
-        {
-            string currentPath = Path.Combine(baseDir, currentFileName);
-            if (File.Exists(currentPath)) return currentPath;
-
-            string previousPath = Path.Combine(baseDir, previousFileName);
-            return File.Exists(previousPath) ? previousPath : currentPath;
-        }
-
-        /// <summary>
-        /// 使用 ip2region 查询并返回格式化结果（Country/Province/City/Isp）
-        /// 优化：不显示 "0" / "-" / "Reserved" 字段；若是内网/保留地址，返回中文友好提示。
-        /// 若没有任何可用字段，返回 "未知"（你也可以改为空字符串以不显示）
-        /// </summary>
-        private string GetIpLocationString(string ip)
-        {
-            if (string.IsNullOrWhiteSpace(ip)) return string.Empty;
-
-            if (!IPAddress.TryParse(ip, out var ipAddr))
-                return "未知";
-
-            // 1) 先處理私有/保留地址 (目前夢酱的邏輯主要是 V4，V6 的特殊地址通常數據庫會包含)
-            string reservedLabel = GetPrivateOrReservedLabel(ipAddr);
-            if (!string.IsNullOrEmpty(reservedLabel))
-                return reservedLabel;
-
-            try
-            {
-                string region = "";
-
-                // 判斷 IP 類型並選擇對應的搜索器
-                if (ipAddr.AddressFamily == AddressFamily.InterNetwork) // IPv4
-                {
-                    if (_ip2regionSearcherV4 == null) return "V4數據庫未加載";
-                    region = _ip2regionSearcherV4.Search(ip);
-                }
-                else if (ipAddr.AddressFamily == AddressFamily.InterNetworkV6) // IPv6
-                {
-                    if (_ip2regionSearcherV6 == null) return "V6數據庫未加載";
-                    region = _ip2regionSearcherV6.Search(ip);
-                }
-                else
-                {
-                    return "未知協議";
-                }
-
-                if (string.IsNullOrWhiteSpace(region)) return "未知";
-
-                // 接下來的格式化邏輯（Split 和 Join）保持不變，因為 ip2region 的格式是一樣的
-                var parts = region.Split('|');
-                var fields = new List<string>();
-                foreach (var part in parts)
-                {
-                    string clean = NormalizeField(part);
-                    if (!string.IsNullOrEmpty(clean)) fields.Add(clean);
-                }
-
-                return fields.Count == 0 ? "未知" : string.Join("/", fields);
-            }
-            catch
-            {
-                return "查詢失敗";
-            }
-        }
-
-        /// <summary>
-        /// 规范化单个字段：去掉 "0", "0/0", "-", "Reserved", "reserved" 等占位值并 Trim。
-        /// 若是保留/占位，返回空字符串。
-        /// </summary>
-        private string NormalizeField(string s)
-        {
-            if (string.IsNullOrWhiteSpace(s)) return "";
-            s = s.Trim();
-
-            // 常见无效占位值
-            if (s == "0" || s == "0.0" || s == "0/0" || s == "-")
-                return "";
-            if (s.Equals("Reserved", StringComparison.OrdinalIgnoreCase) ||
-                s.Equals("保留", StringComparison.OrdinalIgnoreCase))
-                return "";
-
-            // 有些 ip2region 写成 "CN" 在 country；你可以保留或映射（这里保留原样）
-            return s;
-        }
-
-        /// <summary>
-        /// 判断是否是私有/保留/特殊地址并返回友好中文说明（如果匹配则返回非空字符串）
-        /// 返回示例： "内网地址", "CGNAT(运营商私网)", "回环地址", "链路本地", "多播地址", "保留地址"
-        /// 如果不是私有/保留地址，返回 null 或 空串。
-        /// </summary>
-        private string GetPrivateOrReservedLabel(IPAddress ipAddr)
-        {
-            if (ipAddr == null) return null;
-            return IanaReservedIP.Check(ipAddr.ToString());
         }
         private void AppendColorText(string text, Color color, bool addNewLine = false,
             bool detail = false)
@@ -1132,7 +1003,8 @@ namespace NetInfoCheckerX
             cts = new CancellationTokenSource();
             // TraceGEO 由用户在 About 页选择；索引 0 使用本地库，
             // 其余索引使用用户自行加载的地理位置 API。
-            _activeGeoOnlineIndex = ReadTraceGEOIndexFromIni();
+            Api2.ReloadIfChanged();
+            _activeGeoProvider = Api2.ReadConfiguredOnlineProvider("Trace", "TraceGEO", IniPath);
             _geoCache.Clear();
             _enrichPending.Clear();
             _hopGeoOriginal.Clear();
@@ -1567,21 +1439,20 @@ namespace NetInfoCheckerX
         }
 
         internal static async Task<string> ResolveSharedGeoAsync(
-            int providerIndex, string ip, CancellationToken token)
+            GeoProvider provider, string ip, CancellationToken token)
         {
             string local = GetLocalGeoInfo(ip);
             if (string.IsNullOrEmpty(IanaReservedIP.Check(ip)) &&
-                providerIndex > 0 && providerIndex < Api2.GeoCN_Providers.Count)
+                provider != null && !provider.IsLocalDatabase)
             {
-                GeoProvider provider = Api2.GeoCN_Providers[providerIndex];
                 if (TryGetTraceGeoSessionCache(provider, ip, out string cached))
                     return cached;
 
-                SemaphoreSlim sessionGate = GetTraceGeoSessionGate(provider, ip);
+                TraceGeoSessionGate sessionGate = GetTraceGeoSessionGate(provider, ip);
                 bool entered = false;
                 try
                 {
-                    await sessionGate.WaitAsync(token);
+                    await sessionGate.Semaphore.WaitAsync(token);
                     entered = true;
                     if (TryGetTraceGeoSessionCache(provider, ip, out cached))
                         return cached;
@@ -1605,7 +1476,7 @@ namespace NetInfoCheckerX
                 }
                 finally
                 {
-                    if (entered) sessionGate.Release();
+                    ReleaseTraceGeoSessionGate(sessionGate, entered);
                 }
             }
             return local;
@@ -1620,7 +1491,7 @@ namespace NetInfoCheckerX
             {
                 if (CanUseOnlineGeoEnhancement())
                 {
-                    GeoProvider provider = Api2.GeoCN_Providers[_activeGeoOnlineIndex];
+                    GeoProvider provider = _activeGeoProvider;
                     if (TryGetTraceGeoSessionCache(provider, ip, out string sessionCached))
                     {
                         _geoCache[ip] = sessionCached;
@@ -1636,7 +1507,7 @@ namespace NetInfoCheckerX
         private bool EnrichGeoCacheAsync(string ip, CancellationToken token)
         {
             if (!CanUseOnlineGeoEnhancement() || _geoCache.ContainsKey(ip)) return false;
-            GeoProvider provider = Api2.GeoCN_Providers[_activeGeoOnlineIndex];
+            GeoProvider provider = _activeGeoProvider;
             if (TryGetTraceGeoSessionCache(provider, ip, out string sessionCached))
             {
                 _geoCache[ip] = sessionCached;
@@ -1650,7 +1521,7 @@ namespace NetInfoCheckerX
             {
                 bool semaphoreEntered = false;
                 bool sessionGateEntered = false;
-                SemaphoreSlim sessionGate = GetTraceGeoSessionGate(provider, ip);
+                TraceGeoSessionGate sessionGate = GetTraceGeoSessionGate(provider, ip);
                 Stopwatch sw = Stopwatch.StartNew();
                 try
                 {
@@ -1658,7 +1529,7 @@ namespace NetInfoCheckerX
                     semaphoreEntered = true;
                     if (!CanUseOnlineGeoEnhancement()) return;
                     if (_geoCache.ContainsKey(ip)) { Debug.WriteLine($"[GEO-Trace] 跳过(已缓存) ip={ip}"); return; }
-                    await sessionGate.WaitAsync(token);
+                    await sessionGate.Semaphore.WaitAsync(token);
                     sessionGateEntered = true;
                     if (TryGetTraceGeoSessionCache(provider, ip, out sessionCached))
                     {
@@ -1700,7 +1571,7 @@ namespace NetInfoCheckerX
                 }
                 finally
                 {
-                    if (sessionGateEntered) sessionGate.Release();
+                    ReleaseTraceGeoSessionGate(sessionGate, sessionGateEntered);
                     if (semaphoreEntered) _geoEnrichSemaphore.Release();
                     _enrichPending.TryRemove(ip, out _);
                     if (!IsDisposed && IsHandleCreated &&
@@ -1807,7 +1678,7 @@ namespace NetInfoCheckerX
                 ApplyEnrichedGeoToAllStats(ip, cached, stats);
                 return;
             }
-            GeoProvider provider = Api2.GeoCN_Providers[_activeGeoOnlineIndex];
+            GeoProvider provider = _activeGeoProvider;
             if (TryGetTraceGeoSessionCache(provider, ip, out cached))
             {
                 _geoCache[ip] = cached;
@@ -1820,7 +1691,7 @@ namespace NetInfoCheckerX
             Debug.WriteLine($"[GEO-MTR] 发起查询 ttl={ttl} ip={ip}");
             bool semaphoreEntered = false;
             bool sessionGateEntered = false;
-            SemaphoreSlim sessionGate = GetTraceGeoSessionGate(provider, ip);
+            TraceGeoSessionGate sessionGate = GetTraceGeoSessionGate(provider, ip);
             Stopwatch sw = Stopwatch.StartNew();
             try
             {
@@ -1833,7 +1704,7 @@ namespace NetInfoCheckerX
                     Debug.WriteLine($"[GEO-MTR] 跳过(已缓存) ttl={ttl} ip={ip}");
                     return;
                 }
-                await sessionGate.WaitAsync(token);
+                await sessionGate.Semaphore.WaitAsync(token);
                 sessionGateEntered = true;
                 if (TryGetTraceGeoSessionCache(provider, ip, out cached))
                 {
@@ -1884,29 +1755,16 @@ namespace NetInfoCheckerX
             }
             finally
             {
-                if (sessionGateEntered) sessionGate.Release();
+                ReleaseTraceGeoSessionGate(sessionGate, sessionGateEntered);
                 if (semaphoreEntered) _geoEnrichSemaphore.Release();
                 _enrichPending.TryRemove(ip, out _);
             }
         }
 
-        private int ReadTraceGEOIndexFromIni()
-        {
-            try
-            {
-                var sb = new StringBuilder(16);
-                GetPrivateProfileString("Trace", "TraceGEO", "0", sb, sb.Capacity, IniPath);
-                if (int.TryParse(sb.ToString(), out int idx) && idx > 0 && idx < Api2.GeoCN_Providers.Count)
-                    return idx;
-            }
-            catch { }
-            return 0;
-        }
 
         private bool CanUseOnlineGeoEnhancement()
         {
-            return _activeGeoOnlineIndex > 0 &&
-                _activeGeoOnlineIndex < Api2.GeoCN_Providers.Count;
+            return _activeGeoProvider != null;
         }
 
         private static ushort ComputeChecksumRange(byte[] data, int offset, int length)
@@ -2430,12 +2288,11 @@ namespace NetInfoCheckerX
             public static WinDivertTraceSession Open(Trace owner, IPAddress targetIp,
                 IPAddress localIp, string protocol, int targetPort)
             {
-                string dllPath = Path.Combine(Application.StartupPath, "WinDivert.dll");
-                string driverPath = Path.Combine(Application.StartupPath, "WinDivert64.sys");
-                if (!File.Exists(dllPath) || !File.Exists(driverPath))
+                string[] missing = FeatureFiles.Missing("WinDivert.dll", "WinDivert64.sys");
+                if (missing.Length != 0)
                 {
                     throw new WinDivertUnavailableException(
-                        "程序目录缺少必要驱动 (WinDivert.dll 或 WinDivert64.sys)，无法进行测试。");
+                        "程序目录缺少必要驱动：" + string.Join("、", missing));
                 }
 
                 bool isV6 = targetIp.AddressFamily == AddressFamily.InterNetworkV6;
@@ -4292,10 +4149,6 @@ namespace NetInfoCheckerX
                 flashTimer?.Stop();
                 flashTimer?.Dispose();
                 flashTimer = null;
-                _ip2regionSearcherV4?.Dispose();
-                _ip2regionSearcherV6?.Dispose();
-                _ip2regionSearcherV4 = null;
-                _ip2regionSearcherV6 = null;
             }
             catch { }
         }
@@ -4373,32 +4226,6 @@ namespace NetInfoCheckerX
                 MessageBox.Show("提权失败或已取消：" + error, "提权已取消",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
-        }
-
-        private void CheckWinDivertDependencies()
-        {
-            string appPath = AppDomain.CurrentDomain.BaseDirectory;
-            string[] requiredFiles = { "WinDivert.dll", "WinDivert64.sys" };
-            List<string> missingFiles = requiredFiles
-                .Where(file => !File.Exists(Path.Combine(appPath, file)))
-                .ToList();
-
-            if (missingFiles.Count == 0) return;
-
-            string msg =
-                "提示：缺少 TCP/UDP Trace 所需的 WinDivert 驱动\n\n" +
-                string.Join("\n", missingFiles.Select(file => "• " + file)) +
-                "\n\n影响：\n" +
-                "• IPv4 TCP/UDP 将自动使用查询器X原生方法，准确度可能略有降低；\n" +
-                "• IPv6 TCP/UDP 无法测试；\n" +
-                "• IPv4/IPv6 ICMP Trace 不受影响。\n\n" +
-                "可尝试重新下载/解压查询器X/检查杀毒软件，确保依赖完整。";
-
-            MessageBox.Show(
-                msg,
-                "WinDivert驱动缺失",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Warning);
         }
 
         private void btnSave_Click(object sender, EventArgs e)
