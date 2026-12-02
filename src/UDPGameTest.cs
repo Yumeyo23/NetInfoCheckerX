@@ -472,14 +472,30 @@ namespace NetInfoCheckerX
 
         private async Task StartTestAsync()
         {
+            string host = txtServerIP.Text.Trim();
+            string portText = txtServerPort.Text.Trim();
+            // Accept the IP:port or [IPv6]:port copied from the server window.
+            int separator = host.LastIndexOf(':');
+            if (separator > 0 && (host.IndexOf(':') == separator ||
+                                  (host[0] == '[' && host[separator - 1] == ']')))
+            {
+                string addressText = host.Substring(0, separator).Trim('[', ']');
+                IPAddress pastedAddress;
+                if (IPAddress.TryParse(addressText, out pastedAddress))
+                {
+                    portText = host.Substring(separator + 1);
+                    host = pastedAddress.ToString();
+                }
+            }
+
             int port;
-            if (!int.TryParse(txtServerPort.Text.Trim(), out port) || port < 1 || port > 65535)
+            if (!int.TryParse(portText, out port) || port < 1 || port > 65535)
             {
                 MessageBox.Show("请输入 1-65535 之间的服务器端口。", "端口无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
-            string host = txtServerIP.Text.Trim().Trim('[', ']');
+            host = host.Trim('[', ']');
             if (string.IsNullOrWhiteSpace(host))
             {
                 MessageBox.Show("请输入服务器 IP 或域名。", "缺少服务器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -512,6 +528,7 @@ namespace NetInfoCheckerX
                 target = await ResolveTargetAsync(host, _cts.Token);
                 if (target == null) throw new SocketException((int)SocketError.HostNotFound);
                 txtServerIP.Text = target.ToString();
+                txtServerPort.Text = port.ToString();
             }
             catch (Exception ex)
             {
