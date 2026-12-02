@@ -48,6 +48,7 @@ namespace NetInfoCheckerX
         private Task _currentQueryTask;
         private readonly object _queryLock = new object();
         private volatile bool _isClosing;
+        private int _queryGeneration;
 
         private void WriteGeoIndexToIni()
         {
@@ -161,7 +162,7 @@ namespace NetInfoCheckerX
                         btn.BackColor = btnDarkBack;
                         btn.FlatStyle = FlatStyle.Flat;
                         btn.FlatAppearance.BorderColor = Color.DimGray;
-                        btn.FlatAppearance.MouseOverBackColor = Global.Yumeyo;
+                        btn.FlatAppearance.MouseOverBackColor = Global.Yumeyo2;
                     }
                 }
             }
@@ -192,14 +193,9 @@ namespace NetInfoCheckerX
             lblTip.MouseDown += MyMouseDown;
             _ = ApplyFindIPThemeAsync();
 
-            comboGEO.Items.Clear();
-            foreach (var provider in Api2.GeoCN_Providers)
-            {
-                comboGEO.Items.Add(provider.Name);
-            }
-            string geoToolTip = Api2.GetExternalToolTip("GEOCN");
-            if (!string.IsNullOrWhiteSpace(geoToolTip))
-                toolTip1.SetToolTip(comboGEO, geoToolTip);
+            _refreshGeoProviders = CustomConfigurationUi.TrackGeoProviders(comboGEO, toolTip1);
+            _refreshGeoProviders();
+            Activated += (s, args) => _refreshGeoProviders();
             CloudControl.ApplyDevTitle(this);
 
             int savedIndex = ReadGeoIndexFromIni();
@@ -231,6 +227,8 @@ namespace NetInfoCheckerX
             return raw;
         }
 
+        private Action _refreshGeoProviders;
+
         private async void btnOK_Click(object sender, EventArgs e)
         {
             if (_isClosing) return;
@@ -250,11 +248,14 @@ namespace NetInfoCheckerX
                 return;
             }
 
-            int index = comboGEO.SelectedIndex;
+            _refreshGeoProviders?.Invoke();
+            var provider = comboGEO.SelectedItem as GeoProvider;
             string comboIndex = comboGEO.Text;
-            if (index < 0) return;
+            if (provider == null) return;
 
+            int generation = ++_queryGeneration;
             await CancelCurrentQueryAsync();
+            if (_isClosing || generation != _queryGeneration) return;
 
             lblTip.Text = $"正在查询[{comboIndex}]: {ip}";
 
@@ -266,7 +267,6 @@ namespace NetInfoCheckerX
                 var cts = new CancellationTokenSource();
                 CancellationToken queryToken = cts.Token;
 
-                var provider = Api2.GeoCN_Providers[index];
 
                 var queryTask = provider.GetGeoTaskIgnoringPrivacy(ip, queryToken);
 
@@ -278,29 +278,25 @@ namespace NetInfoCheckerX
 
                 var result = await queryTask;
 
-                if (queryToken.IsCancellationRequested || _isClosing)
+                if (queryToken.IsCancellationRequested || _isClosing || generation != _queryGeneration)
                 {
                     return;
                 }
 
-                this.Invoke(new Action(() =>
-                {
-                    txtResult1.Text = result.Loc;
-                    txtResult2.Text = result.AS;
-
-                    lblTip.Text = $"查询结果[{comboIndex}]: {ip}";
-                }));
+                txtResult1.Text = result.Loc;
+                txtResult2.Text = result.AS;
+                lblTip.Text = $"查询结果[{comboIndex}]: {ip}";
             }
             catch (OperationCanceledException)
             {
-                if (!_isClosing && !IsDisposed)
+                if (!_isClosing && !IsDisposed && generation == _queryGeneration)
                 {
                     lblTip.Text = "查询已取消";
                 }
             }
             catch (Exception ex)
             {
-                if (!_isClosing && !IsDisposed)
+                if (!_isClosing && !IsDisposed && generation == _queryGeneration)
                 {
                     lblTip.Text = "查询出错啦~";
                     txtResult2.Text = ex.Message;
@@ -309,7 +305,7 @@ namespace NetInfoCheckerX
             }
             finally
             {
-                if (!_isClosing && !IsDisposed) btnOK.Enabled = true;
+                if (!_isClosing && !IsDisposed && generation == _queryGeneration) btnOK.Enabled = true;
             }
         }
 
