@@ -587,6 +587,7 @@ namespace NetInfoCheckerX
             using (Button cancelButton = new Button())
             {
                 dialog.Text = "重命名配置 ✧ NetInfoCheckerX";
+                dialog.Icon = Properties.Resources.WindowIcon;
                 dialog.ClientSize = new Size(360, 112);
                 dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dialog.MaximizeBox = false;
