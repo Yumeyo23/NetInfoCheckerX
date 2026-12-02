@@ -50,7 +50,6 @@ namespace NetInfoCheckerX
         private Task _sendTask;
         private System.Windows.Forms.Timer _statusTimer;
         private bool _running;
-        private string _listenDescription;
         private volatile string _lastNetworkError;
         private long _bytesReceived;
         private long _bytesSent;
@@ -83,7 +82,7 @@ namespace NetInfoCheckerX
 
             BackColor = windowBack;
 
-            Label[] titleLabels = { label1, label5 };
+            Label[] titleLabels = { label5 };
             foreach (Label label in titleLabels)
             {
                 if (label == null) continue;
@@ -135,17 +134,34 @@ namespace NetInfoCheckerX
             if (pictureBox1 != null)
                 pictureBox1.BackColor = Color.Transparent;
         }
+        [DllImport("user32.dll")]
+        public static extern bool ReleaseCapture();
 
+        [DllImport("user32.dll")]
+        public static extern bool SendMessage(IntPtr hwnd, int wMsg, int wParam, int lParam);
+
+        private const int WM_SYSCOMMAND = 0x0112;
+        private const int SC_MOVE = 0xF010;
+        private const int HTCAPTION = 0x0002;
+
+        private void MyMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                ReleaseCapture();
+                SendMessage(this.Handle, WM_SYSCOMMAND, SC_MOVE + HTCAPTION, 0);
+            }
+        }
         private void UDPGameTestServer_Load(object sender, EventArgs e)
         {
             this.MinimumSize = this.Size;
+            this.MouseDown += MyMouseDown;
+            pictureBox1.MouseDown += MyMouseDown;
             ApplyServerTheme();
             PopulateBindAddresses();
             comboServer.DropDownStyle = ComboBoxStyle.DropDown;
             lblStatus.Multiline = true;
             lblStatus.WordWrap = true;
-            lblStatus.ScrollBars = ScrollBars.Vertical;
-            label1.MouseDown += label1_MouseDown;
             CloudControl.UsedTimesCounter("PingUDPGameServer");
             lblStatus.Text = "服务未启动\r\n";
             _runtimeWarmupTask = Task.Run(() => UdpGameRuntimeWarmup.Run(typeof(UDPGameTestServer)));
@@ -249,7 +265,10 @@ namespace NetInfoCheckerX
                     socket.ReceiveTimeout = 500;
                     socket.SendTimeout = 500;
                 }
-                _listenDescription = string.Join("\r\n", sockets.Select(DescribeListeningSocket));
+                string heading = "服务已启动";
+                if (item.AllInterfaces)
+                    heading += "\n" + string.Join("\n", sockets.Select(DescribeListeningSocket));
+                lblStatus.SetAddresses(FormatStatus(0, 0, 0), heading, GetClientEndpoints(sockets));
                 _transports = sockets.Select(socket => new UdpGameServerTransport(socket)).ToArray();
                 _lastNetworkError = null;
                 _cts = new CancellationTokenSource();
@@ -266,7 +285,6 @@ namespace NetInfoCheckerX
                 _receiveTask = Task.WhenAll(_transports.Select(transport =>
                     Task.Run(() => ReceiveLoop(transport, serverToken))));
                 _sendTask = Task.Run(() => SendLoop(serverToken));
-                lblStatus.Text = "服务已启动\r\n" + _listenDescription + "\r\n等待客户端连接...";
             }
             catch (Exception ex)
             {
@@ -274,6 +292,7 @@ namespace NetInfoCheckerX
                 _transports = new UdpGameServerTransport[0];
                 if (sockets != null)
                     foreach (Socket socket in sockets) socket.Dispose();
+                lblStatus.Text = "服务启动失败";
                 MessageBox.Show("服务启动失败：\r\n" + ex.Message, "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -355,6 +374,26 @@ namespace NetInfoCheckerX
                 ? "IPv6 全部网卡"
                 : endpoint.Address.Equals(IPAddress.Any) ? "IPv4 全部网卡" : "指定网卡";
             return "监听：" + endpoint + "（" + scope + "）";
+        }
+
+        private static IEnumerable<string> GetClientEndpoints(IEnumerable<Socket> sockets)
+        {
+            var endpoints = new List<string>();
+            foreach (Socket socket in sockets)
+            {
+                var local = (IPEndPoint)socket.LocalEndPoint;
+                if (local.Address.Equals(IPAddress.Any) || local.Address.Equals(IPAddress.IPv6Any))
+                {
+                    endpoints.AddRange(NicHelper.GetUsableIPAddresses()
+                        .Where(nic => nic.Address.AddressFamily == local.AddressFamily)
+                        .Select(nic => new IPEndPoint(nic.Address, local.Port).ToString()));
+                }
+                else
+                {
+                    endpoints.Add(local.ToString());
+                }
+            }
+            return endpoints.Distinct();
         }
 
         private void ReceiveLoop(UdpGameServerTransport transport, CancellationToken token)
@@ -589,15 +628,21 @@ namespace NetInfoCheckerX
             long sendRate = sent - _lastBytesSent;
             _lastBytesReceived = received;
             _lastBytesSent = sent;
-            int online, pending;
+            int online;
             lock (_sessionsLock)
             {
                 online = _sessions.Values.Count(session => session.HasUpstreamData);
-                pending = _sessions.Count - online;
             }
-            lblStatus.Text = _listenDescription + "\r\n" + string.Format("在线客户端：{0}（握手中：{1}）\r\n↑ {2}/s    ↓ {3}/s\r\n请用查询器X“延迟测试-UDP游戏模拟(客户端)”连接并开启测试。", online, pending, FormatRate(sendRate), FormatRate(receiveRate));
+            string status = FormatStatus(online, sendRate, receiveRate);
             string error = _lastNetworkError;
-            if (!string.IsNullOrEmpty(error)) lblStatus.AppendText("\r\n最近收发错误：" + error);
+            if (!string.IsNullOrEmpty(error)) status += "\r\n最近收发错误：" + error;
+            lblStatus.UpdateStatus(status);
+        }
+
+        private static string FormatStatus(int online, long sendRate, long receiveRate)
+        {
+            return string.Format("在线客户端：{0}    ↑ {1}/s    ↓ {2}/s",
+                online, FormatRate(sendRate), FormatRate(receiveRate));
         }
 
         private static string FormatRate(long bytes)
