@@ -246,7 +246,7 @@ namespace NetInfoCheckerX
             }
         }
 
-        private static StunResult ParseResponse(byte[] data, int length, byte[] originalTransactionId)
+        internal static StunResult ParseResponse(byte[] data, int length, byte[] originalTransactionId)
         {
             if (length < 20)
                 return null;
