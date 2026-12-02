@@ -301,17 +301,20 @@ namespace NetInfoCheckerX
             }
         }
 
+        private CancellationTokenSource _importCancellation;
+
         private void SetRunningState()
         {
+            bool idle = !_running && _importCancellation == null;
             foreach (Control c in new Control[] { radioRange, radioCIDR, comboLocalEnd, btnLoad })
-                c.Enabled = !_running;
-            btnStart.Enabled = true;
+                c.Enabled = idle;
+            btnStart.Enabled = _importCancellation == null;
             btnStart.Text = _running ? "停止" : "开扫";
             toolTip1.SetToolTip(btnStart, _running ? "停止本轮扫描，保留已发现的设备；部分结果不判断设备增减。" :
                 "扫描指定 IPv4 范围中的在线设备；再次点击可停止。");
-            txtStart.Enabled = txtEnd.Enabled = !_running && radioRange.Checked;
-            txtCIDR.Enabled = !_running && radioCIDR.Checked;
-            btnSave.Enabled = !_running && _current != null;
+            txtStart.Enabled = txtEnd.Enabled = idle && radioRange.Checked;
+            txtCIDR.Enabled = idle && radioCIDR.Checked;
+            btnSave.Enabled = idle && _current != null;
         }
 
         private void progressTimer_Tick(object sender, EventArgs e)
@@ -567,27 +570,49 @@ namespace NetInfoCheckerX
             }
         }
 
-        private void btnLoad_Click(object sender, EventArgs e)
+        private async void btnLoad_Click(object sender, EventArgs e)
         {
+            if (_running || _importCancellation != null) return;
+            string path;
             using (var dialog = new OpenFileDialog { Title = "读取上次 IPv4 扫描记录", Filter = "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*" })
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                try
-                {
-                    var loaded = IPv4ScanSnapshot.Load(dialog.FileName);
-                    _baseline = null;
-                    _current = loaded;
-                    _lastCompleted = loaded.Completed ? loaded : null;
-                    _databaseWarning = "";
-                    radioRange.Checked = true;
-                    txtStart.Text = IPv4ScanRange.Address(loaded.Range.First).ToString();
-                    txtEnd.Text = IPv4ScanRange.Address(loaded.Range.Last).ToString();
-                    chkCompare.Checked = true;
-                    RenderResults();
-                    btnSave.Enabled = true;
-                    SetStatus($"已读取 {loaded.Devices.Count} 台设备；" + (loaded.Completed ? "下次扫描将与此记录对比" : "文件为部分记录，不能作为增减对比基准"));
-                }
-                catch (Exception ex) { MessageBox.Show(this, "读取失败：" + ex.Message, "IPv4简单扫描", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+                path = dialog.FileName;
+            }
+
+            var cancellation = new CancellationTokenSource();
+            _importCancellation = cancellation;
+            SetRunningState();
+            SetStatus("正在读取扫描记录…");
+            try
+            {
+                CancellationToken token = cancellation.Token;
+                var loaded = await Task.Run(() => IPv4ScanSnapshot.Load(path, token), token);
+                if (_closing || IsDisposed || Disposing) return;
+
+                _baseline = null;
+                _current = loaded;
+                _lastCompleted = loaded.Completed ? loaded : null;
+                _databaseWarning = "";
+                radioRange.Checked = true;
+                txtStart.Text = IPv4ScanRange.Address(loaded.Range.First).ToString();
+                txtEnd.Text = IPv4ScanRange.Address(loaded.Range.Last).ToString();
+                chkCompare.Checked = true;
+                RenderResults();
+                SetStatus($"已读取 {loaded.Devices.Count} 台设备；" + (loaded.Completed ? "下次扫描将与此记录对比" : "文件为部分记录，不能作为增减对比基准"));
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                if (_closing || IsDisposed || Disposing) return;
+                SetStatus("读取扫描记录失败");
+                MessageBox.Show(this, "读取失败：" + ex.Message, "IPv4简单扫描", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                _importCancellation = null;
+                cancellation.Dispose();
+                if (!_closing && !IsDisposed && !Disposing) SetRunningState();
             }
         }
 
@@ -638,6 +663,7 @@ namespace NetInfoCheckerX
             SaveInputs();
             _closing = true;
             _cancellation?.Cancel();
+            _importCancellation?.Cancel();
             progressTimer.Stop();
             hoverTimer.Stop();
         }
@@ -646,6 +672,7 @@ namespace NetInfoCheckerX
         {
             _closing = true;
             _cancellation?.Cancel();
+            _importCancellation?.Cancel();
             _addedFont?.Dispose();
             _removedFont?.Dispose();
             _addedFont = _removedFont = null;
