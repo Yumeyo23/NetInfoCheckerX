@@ -32,30 +32,11 @@ namespace NetInfoCheckerX
                 SendMessage(this.Handle, WM_SYSCOMMAND, SC_MOVE + HTCAPTION, 0);
             }
         }
-        private readonly string[] requiredFiles;
         public HWInfoCPP()
         {
             InitializeComponent();
-            // 定义需要检查的文件列表
-            requiredFiles = new string[]
-            {
-            "TbToolsHWInfo2.exe",
-            };
-
-            // 检查是否已有实例
-            var existingForm = Application.OpenForms.OfType<HWInfoCPP>()
-                                  .FirstOrDefault(f => f != this);
-            if (existingForm != null)
-            {
-                existingForm.BringToFront();
-                existingForm.Focus();
-                this.Dispose(); // 释放自己
-            }
-            else
-            {
-                base.Show();
-            }
         }
+
         private async Task ApplyHWInfoThemeAsync()
         {
 
@@ -85,38 +66,6 @@ namespace NetInfoCheckerX
             this.MinimumSize = this.Size;
             this.MouseDown += MyMouseDown;
             pictureBox1.MouseDown += MyMouseDown;
-
-            try
-            {
-                string appPath = Application.StartupPath;
-
-                List<string> missingFiles = new List<string>();
-
-                foreach (string file in requiredFiles)
-                {
-                    string filePath = Path.Combine(appPath, file);
-                    if (!File.Exists(filePath))
-                    {
-                        missingFiles.Add(file);
-                    }
-                }
-
-                if (missingFiles.Count > 0)
-                {
-                    string message = $"缺少运行图吧硬件检测C++版必要的文件：\n{string.Join("\n", missingFiles)}\n\n建议重新打开/解压查询器X/检查杀毒软件喵。";
-
-                    MessageBox.Show(message, "文件缺失了", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    this.Close();
-                    return;
-                }
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"检查文件时出错：{ex.Message}", "错误",
-                    MessageBoxButtons.OK, MessageBoxIcon.Error);
-                this.Close();
-                return;
-            }
 
             txtPCINFO.Text = "                           🔰   正在读取配置(TbTools-C++)   🔰\r\nTips:     1.本工具取自图吧工具箱API(C++预览版)\r\n            2.配置检测仅供参考, 请自行核对~\r\n            3. 如遇程序报错, 请检查查询器X运行目录下组件是否完整, 是否被Defender, 360等软件拦截喵";
 
