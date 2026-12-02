@@ -28,24 +28,7 @@ namespace NetInfoCheckerX
             try
             {
                 lock (SyncRoot)
-                {
-                    bool needsMigration;
-                    string text = ReadText(filePath, out needsMigration);
-                    value = IniDocument.Parse(text).GetValue(section, key, value);
-
-                    // A read also repairs an already-unreadable legacy file. Failure to
-                    // migrate must not prevent the program from using the value it read.
-                    if (needsMigration && File.Exists(filePath))
-                    {
-                        try
-                        {
-                            File.WriteAllText(filePath, text, Utf8WithBom);
-                        }
-                        catch
-                        {
-                        }
-                    }
-                }
+                    value = ReadDocument(filePath).GetValue(section, key, value);
             }
             catch
             {
@@ -64,6 +47,58 @@ namespace NetInfoCheckerX
             return value.Length;
         }
 
+        internal static Func<string, string, string, string> ReadSnapshot(string filePath, int maxLength)
+        {
+            try
+            {
+                IniDocument document;
+                lock (SyncRoot)
+                    document = ReadDocument(filePath);
+                return (section, key, fallback) =>
+                {
+                    string value = document.GetValue(section, key, fallback);
+                    return value.Length <= maxLength ? value : value.Substring(0, maxLength);
+                };
+            }
+            catch { return (section, key, fallback) => fallback; }
+        }
+
+        private static IniDocument ReadDocument(string filePath)
+        {
+            string text = ReadText(filePath, out bool needsMigration);
+            IniDocument document = IniDocument.Parse(text);
+            if (needsMigration && File.Exists(filePath))
+            {
+                try { File.WriteAllText(filePath, text, Utf8WithBom); }
+                catch { }
+            }
+            return document;
+        }
+
+        internal static bool WriteValues(string section, string filePath, IEnumerable<KeyValuePair<string, string>> values)
+        {
+            try
+            {
+                lock (SyncRoot)
+                {
+                    var document = IniDocument.Parse(ReadText(filePath, out _));
+                    foreach (var item in values)
+                        document.SetValue(section, item.Key, SanitizeValue(item.Value));
+                    SaveDocument(filePath, document);
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static void SaveDocument(string filePath, IniDocument document)
+        {
+            string directory = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+                Directory.CreateDirectory(directory);
+            File.WriteAllText(filePath, document.ToString(), Utf8WithBom);
+        }
+
         public static int WritePrivateProfileString(
             string section,
             string key,
@@ -74,6 +109,10 @@ namespace NetInfoCheckerX
             {
                 lock (SyncRoot)
                 {
+                    // 删除不存在的设置不应创建 INI 文件或目录。
+                    if ((key == null || value == null) && !File.Exists(filePath))
+                        return 1;
+
                     bool ignored;
                     IniDocument document = IniDocument.Parse(ReadText(filePath, out ignored));
 
@@ -84,11 +123,7 @@ namespace NetInfoCheckerX
                     else
                         document.SetValue(section, key, SanitizeValue(value));
 
-                    string directory = Path.GetDirectoryName(filePath);
-                    if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
-                        Directory.CreateDirectory(directory);
-
-                    File.WriteAllText(filePath, document.ToString(), Utf8WithBom);
+                    SaveDocument(filePath, document);
                 }
 
                 return 1;
@@ -98,6 +133,24 @@ namespace NetInfoCheckerX
                 // Match the old Win32 calls: callers can treat zero as a failed write.
                 return 0;
             }
+        }
+
+        internal static bool EnsureValueExists(string section, string key, string defaultValue, string filePath)
+        {
+            try
+            {
+                lock (SyncRoot)
+                {
+                    bool ignored;
+                    IniDocument document = IniDocument.Parse(ReadText(filePath, out ignored));
+                    // 空值也是用户已有配置；仅在键缺失时补齐，不重复添加节。
+                    if (document.GetValue(section, key, null) != null) return true;
+                    document.SetValue(section, key, SanitizeValue(defaultValue));
+                    SaveDocument(filePath, document);
+                    return true;
+                }
+            }
+            catch { return false; }
         }
 
         private static string ReadText(string filePath, out bool needsMigration)
