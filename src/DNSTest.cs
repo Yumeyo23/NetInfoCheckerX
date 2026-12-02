@@ -104,6 +104,7 @@ namespace NetInfoCheckerX
         private CancellationTokenSource _testCts;
         private bool _isRunning;
         private const string QueryingText = "挠头中…";
+        private const string ResultToolTipHint = "，双击查看完整解析结果";
 
         private static readonly Regex _dohIpRegex =
             new Regex(@"""data""\s*:\s*""([0-9a-fA-F.:]+)""", RegexOptions.Compiled);
@@ -143,6 +144,54 @@ namespace NetInfoCheckerX
                 new DnsRow { ServerCombo = comboBox5,                    ResultLabel = lblMS1 },
                 new DnsRow { Server = "1.14.5.14",                     ResultLabel = lblWrong1 },
             };
+
+            foreach (var row in _rows)
+                row.ResultLabel.DoubleClick += ResultLabel_DoubleClick;
+        }
+
+        private void ResultLabel_DoubleClick(object sender, EventArgs e)
+        {
+            var resultLabel = (Label)sender;
+            string fullResult = resultLabel.Tag as string;
+            if (string.IsNullOrEmpty(fullResult)) return;
+
+            bool isLight = Global.isThemelight;
+            using (var dialog = new Form())
+            {
+                dialog.SuspendLayout();
+                dialog.Text = "DNS解析详情 ✧ NetInfoCheckerX";
+                dialog.Icon = Icon;
+                dialog.Font = Font;
+                dialog.AutoScaleDimensions = new SizeF(96F, 96F);
+                dialog.AutoScaleMode = AutoScaleMode.Dpi;
+                dialog.ClientSize = new Size(480, 220);
+                dialog.FormBorderStyle = FormBorderStyle.Sizable;
+                dialog.StartPosition = FormStartPosition.CenterParent;
+                dialog.MaximizeBox = false;
+                dialog.MinimizeBox = false;
+                dialog.ShowInTaskbar = false;
+                dialog.BackColor = BackColor;
+                dialog.Margin = Padding.Empty;
+                dialog.Padding = Padding.Empty;
+
+                var details = new TextBox
+                {
+                    Dock = DockStyle.Fill,
+                    Margin = Padding.Empty,
+                    Multiline = true,
+                    ReadOnly = true,
+                    ScrollBars = ScrollBars.Vertical,
+                    BorderStyle = isLight ? BorderStyle.Fixed3D : BorderStyle.FixedSingle,
+                    BackColor = isLight ? Global.colorWhite : Global.themeBlack,
+                    ForeColor = isLight ? Color.Black : Color.White,
+                    Text = fullResult
+                };
+                details.Select(0, 0);
+                dialog.Controls.Add(details);
+                dialog.ResumeLayout(true);
+                dialog.ShowDialog(this);
+                dialog.MinimumSize = dialog.Size;
+            }
         }
 
         private void SafeInvoke(Control ctrl, Action action)
@@ -226,9 +275,22 @@ namespace NetInfoCheckerX
             SafeInvoke(targetLabel, () =>
             {
                 if (token.IsCancellationRequested) return;
-                targetLabel.Text = display;
-                toolTip1.SetToolTip(targetLabel, full);
+                SetResultLabel(targetLabel, display, full);
             });
+        }
+
+        private void SetResultLabel(Label targetLabel, string display, string full = null)
+        {
+            targetLabel.Text = display;
+            targetLabel.Tag = full;
+
+            string tooltip = null;
+            if (!string.IsNullOrEmpty(full))
+            {
+                int firstLineEnd = full.IndexOf(Environment.NewLine, StringComparison.Ordinal);
+                tooltip = firstLineEnd < 0 ? full + ResultToolTipHint : full.Insert(firstLineEnd, ResultToolTipHint);
+            }
+            toolTip1.SetToolTip(targetLabel, tooltip);
         }
 
         private async Task PerformSystemDnsTest(string domain, Label targetLabel, CancellationToken token)
@@ -569,7 +631,6 @@ namespace NetInfoCheckerX
         {
             SaveSettings();
             _testCts?.Cancel();
-            _testCts?.Dispose();
         }
 
         private async void btnStart1_Click(object sender, EventArgs e)
@@ -582,7 +643,6 @@ namespace NetInfoCheckerX
             }
 
             _isRunning = true;
-            _testCts?.Dispose();
             var currentCts = new CancellationTokenSource();
             _testCts = currentCts;
             btnStart1.Text = "取消";
@@ -598,8 +658,11 @@ namespace NetInfoCheckerX
                 {
                     _testCts = null;
                     _isRunning = false;
-                    SetDnsComboBoxesEnabled(true);
-                    SafeInvoke(btnStart1, () => btnStart1.Text = "开测");
+                    if (!IsDisposed && !Disposing)
+                    {
+                        SetDnsComboBoxesEnabled(true);
+                        SafeInvoke(btnStart1, () => btnStart1.Text = "开测");
+                    }
                 }
             }
         }
@@ -609,11 +672,7 @@ namespace NetInfoCheckerX
             foreach (var row in _rows)
             {
                 Label target = row.ResultLabel;
-                SafeInvoke(target, () =>
-                {
-                    target.Text = "-";
-                    toolTip1.SetToolTip(target, null);
-                });
+                SafeInvoke(target, () => SetResultLabel(target, "-"));
             }
         }
 
@@ -625,10 +684,7 @@ namespace NetInfoCheckerX
                 SafeInvoke(target, () =>
                 {
                     if (target.Text == QueryingText)
-                    {
-                        target.Text = "-";
-                        toolTip1.SetToolTip(target, null);
-                    }
+                        SetResultLabel(target, "-");
                 });
             }
         }
@@ -661,11 +717,7 @@ namespace NetInfoCheckerX
                     token.ThrowIfCancellationRequested();
 
                     Label targetLabel = row.ResultLabel;
-                    SafeInvoke(targetLabel, () =>
-                    {
-                        targetLabel.Text = QueryingText;
-                        toolTip1.SetToolTip(targetLabel, null);
-                    });
+                    SafeInvoke(targetLabel, () => SetResultLabel(targetLabel, QueryingText));
 
                     if (row.Server == null)
                         tasks.Add(PerformSystemDnsTest(domain, targetLabel, token));
@@ -692,7 +744,7 @@ namespace NetInfoCheckerX
         }
 
         // TextChanged handlers — kept for Designer.cs compatibility.
-        // Tooltips are now set directly in UpdateLabelResult(), so these are no-ops.
+        // SetResultLabel manages the result tooltips.
         private void lblSysBaidu_TextChanged(object sender, EventArgs e) { }
         private void lbl223Baidu_TextChanged(object sender, EventArgs e) { }
         private void lbl114Baidu_TextChanged(object sender, EventArgs e) { }
