@@ -404,6 +404,8 @@ namespace NetInfoCheckerX
 
         #region IP 提取与验证
 
+        private const string IPv6CandidatePattern = @"(?<![0-9a-fA-F:.])(?=[0-9a-fA-F:.]*:)[0-9a-fA-F:.]+(?![0-9a-fA-F:.])";
+
         /// <summary>
         /// 万能提取方法：优先识别 HttpHelper 的报错，其次正则提取 IP
         /// </summary>
@@ -423,18 +425,15 @@ namespace NetInfoCheckerX
 
             // 3. 正则提取
             const string patternV4 = @"\b(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b";
-            const string patternV6 = @"(?i)\b(?:(?:[a-f0-9]{1,4}:){7}[a-f0-9]{1,4}|(?:[a-f0-9]{1,4}:){1,7}:|:(?::[a-f0-9]{1,4}){1,7}|(?:[a-f0-9]{1,4}:){1,6}:[a-f0-9]{1,4}|(?:[a-f0-9]{1,4}:){1,5}(?::[a-f0-9]{1,4}){1,2}|(?:[a-f0-9]{1,4}:){1,4}(?::[a-f0-9]{1,4}){1,3}|(?:[a-f0-9]{1,4}:){1,3}(?::[a-f0-9]{1,4}){1,4}|(?:[a-f0-9]{1,4}:){1,2}(?::[a-f0-9]{1,4}){1,5}|[a-f0-9]{1,4}:(?::[a-f0-9]{1,4}){1,6}|::)\b";
-
-            string pattern = isIPv6 ? patternV6 : patternV4;
-            var match = Regex.Match(content, pattern);
-
-            if (match.Success)
+            string pattern = isIPv6 ? IPv6CandidatePattern : patternV4;
+            foreach (Match match in Regex.Matches(content, pattern))
             {
-                string ip = match.Value.Trim().Replace("\"", "");
-                if (isIPv6 || IsValidIPv4(ip))
-                {
-                    return ip;
-                }
+                string candidate = match.Value.TrimEnd('.');
+                if (!isIPv6 && IsValidIPv4(candidate))
+                    return candidate;
+                if (isIPv6 && IPAddress.TryParse(candidate, out IPAddress address) &&
+                    address.AddressFamily == AddressFamily.InterNetworkV6)
+                    return candidate;
             }
 
             // 4. 检查常见的 HTTP 状态码或 API 级错误
@@ -469,12 +468,10 @@ namespace NetInfoCheckerX
             }
 
             const string patternV4 = @"(?<![0-9]\.)\b(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b(?!\.[0-9])";
-            const string patternV6Candidate = @"(?<![0-9a-fA-F:.])(?=[0-9a-fA-F:.]*:)[0-9a-fA-F:.]+(?![0-9a-fA-F:.])";
-
             var matches = new List<Match>();
             foreach (Match match in Regex.Matches(content, patternV4))
                 matches.Add(match);
-            foreach (Match match in Regex.Matches(content, patternV6Candidate))
+            foreach (Match match in Regex.Matches(content, IPv6CandidatePattern))
                 matches.Add(match);
             matches.Sort((left, right) => left.Index.CompareTo(right.Index));
 
