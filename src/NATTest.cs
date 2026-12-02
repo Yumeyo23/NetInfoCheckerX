@@ -2742,17 +2742,7 @@ namespace NetInfoCheckerX
 
         private void btnRFCCompare_Click(object sender, EventArgs e)
         {
-            string fileName = "Nat.Stun.Compare.gif";
-            string filePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, fileName);
-            if (File.Exists(filePath))
-            {
-                SystemSounds.Beep.Play();
-                Process.Start(filePath);
-            }
-            else
-            {
-                SystemSounds.Asterisk.Play();
-            }
+            ShowNatReferenceImage("NAT 类型定义对比", "Nat.Stun.Compare.gif");
         }
 
         private void btnTrace_Click(object sender, EventArgs e)
@@ -2761,8 +2751,6 @@ namespace NetInfoCheckerX
             secondForm.Show();
         }
 
-        private static long WritePrivateProfileString(string section, string key, string val, string filePath)
-            => IniFileHelper.WritePrivateProfileString(section, key, val, filePath);
         private static int GetPrivateProfileString(string section, string key, string def, System.Text.StringBuilder retVal, int size, string filePath)
             => IniFileHelper.GetPrivateProfileString(section, key, def, retVal, size, filePath);
 
@@ -2771,33 +2759,29 @@ namespace NetInfoCheckerX
 
         private void SaveNATSettings()
         {
-            WritePrivateProfileString("NATTest", "checkPortRandom", checkPortRandom.Checked.ToString().ToLower(), iniPath);
-            WritePrivateProfileString("NATTest", "checkPortMode", checkPortMode.Checked.ToString().ToLower(), iniPath);
-            WritePrivateProfileString("NATTest", "checkPortRange", checkPortRange.Checked.ToString().ToLower(), iniPath);
-            WritePrivateProfileString("NATTest", "checkSelectIP", checkSelectIP.Checked.ToString().ToLower(), iniPath);
-
+            var values = new Dictionary<string, string>
+            {
+                { "checkPortRandom", checkPortRandom.Checked ? "true" : "false" },
+                { "checkPortMode", checkPortMode.Checked ? "true" : "false" },
+                { "checkPortRange", checkPortRange.Checked ? "true" : "false" },
+                { "checkSelectIP", checkSelectIP.Checked ? "true" : "false" }
+            };
             string serverText = comboServer.Text;
             if (!string.IsNullOrEmpty(serverText))
-                WritePrivateProfileString("NATTest", "Server", serverText, iniPath);
+                values.Add("Server", serverText);
 
             string portText = txtServerPort.Text;
             if (!string.IsNullOrEmpty(portText))
-                WritePrivateProfileString("NATTest", "ServerPort", portText, iniPath);
+                values.Add("ServerPort", portText);
 
-            WritePrivateProfileString("NATTest", "Timeout", GetTimeoutMs().ToString(), iniPath);
+            values.Add("Timeout", GetTimeoutMs().ToString());
+            IniFileHelper.WriteValues("NATTest", iniPath, values);
         }
 
         private void LoadCheckStates()
         {
-            // 准备一个"小篮子"来装读取到的字符串
-            System.Text.StringBuilder temp = new System.Text.StringBuilder(255);
-
-            // 定义一个简单的内部读取小方法，方便复用
-            string ReadIni(string key, string defaultVal = "true")
-            {
-                GetPrivateProfileString("NATTest", key, defaultVal, temp, 255, iniPath);
-                return temp.ToString();
-            }
+            var read = IniFileHelper.ReadSnapshot(iniPath, 254);
+            string ReadIni(string key) => read("NATTest", key, "true");
 
             // 设置勾选框状态
             checkPortRandom.Checked = ReadIni("checkPortRandom").ToLower() == "true";
@@ -3103,16 +3087,57 @@ namespace NetInfoCheckerX
 
         private void btnMiaoDong_Click(object sender, EventArgs e)
         {
-            string fileName = "Nat.Stun.XiaoBai.png";
-            string filePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, fileName);
-            if (File.Exists(filePath))
+            ShowNatReferenceImage("NAT 类型小白秒懂", "Nat.Stun.XiaoBai.png");
+        }
+
+        private void ShowNatReferenceImage(string title, string resourceName)
+        {
+            try
             {
-                SystemSounds.Beep.Play();
-                Process.Start(filePath);
+                using (Stream stream = typeof(NATTest).Assembly.GetManifestResourceStream(
+                    "NetInfoCheckerX.Resources." + resourceName))
+                using (Image image = Image.FromStream(stream))
+                using (var preview = new Form())
+                {
+                    Rectangle workingArea = Screen.FromControl(this).WorkingArea;
+                    float dpiScale = DpiHelper.GetScale(this);
+                    if (dpiScale <= 0F || float.IsNaN(dpiScale) || float.IsInfinity(dpiScale))
+                        dpiScale = 1F;
+
+                    // 窗体尺寸按 96 DPI 逻辑像素设置，由 WinForms 根据当前屏幕 DPI 缩放。
+                    int maxClientWidth = Math.Max(1, (int)(workingArea.Width * 0.9F / dpiScale));
+                    int maxClientHeight = Math.Max(1, (int)(workingArea.Height * 0.9F / dpiScale));
+                    double imageScale = Math.Min(1D, Math.Min(
+                        (double)maxClientWidth / image.Width,
+                        (double)maxClientHeight / image.Height));
+
+                    preview.Text = title;
+                    preview.StartPosition = FormStartPosition.CenterParent;
+                    preview.ShowInTaskbar = false;
+                    preview.ShowIcon = false;
+                    preview.MinimizeBox = false;
+                    preview.MaximizeBox = false;
+                    preview.FormBorderStyle = FormBorderStyle.SizableToolWindow;
+                    preview.AutoScaleDimensions = new SizeF(96F, 96F);
+                    preview.AutoScaleMode = AutoScaleMode.Dpi;
+                    preview.ClientSize = new Size(
+                        Math.Max(1, (int)Math.Round(image.Width * imageScale)),
+                        Math.Max(1, (int)Math.Round(image.Height * imageScale)));
+
+                    var imageBox = new PictureBox
+                    {
+                        Dock = DockStyle.Fill,
+                        Image = image,
+                        SizeMode = PictureBoxSizeMode.Zoom
+                    };
+                    preview.Controls.Add(imageBox);
+                    SystemSounds.Beep.Play();
+                    preview.ShowDialog(this);
+                }
             }
-            else
+            catch (Exception ex)
             {
-                SystemSounds.Asterisk.Play();
+                MessageBox.Show(this, "无法打开图片：" + ex.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
