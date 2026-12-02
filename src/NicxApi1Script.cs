@@ -116,15 +116,9 @@ namespace NetInfoCheckerX
                     });
                 }
 
-                // 当前 API1 以 ID 同时作为显示序号；按 ID 排序可保持原有列表顺序，
-                // 修改外置文件中的 ID 后，显示顺序也随之变化。
-                stagedCN.Sort((left, right) => left.ID.CompareTo(right.ID));
-                stagedYX.Sort((left, right) => left.ID.CompareTo(right.ID));
-                stagedGFW.Sort((left, right) => left.ID.CompareTo(right.ID));
-
-                AppendProviders(ipcn, stagedCN);
-                AppendProviders(ipcnyx, stagedYX);
-                AppendProviders(ipgfw, stagedGFW);
+                MergeApi1Providers(ipcn, stagedCN);
+                MergeApi1Providers(ipcnyx, stagedYX);
+                MergeApi1Providers(ipgfw, stagedGFW);
 
                 foreach (KeyValuePair<string, string> pair in catalog.ToolTips)
                     toolTips[pair.Key] = pair.Value;
@@ -560,14 +554,16 @@ namespace NetInfoCheckerX
             catch { }
         }
 
-        private static void AppendProviders(
+        private static void MergeApi1Providers(
             IList<ApiProvider> destination,
             IList<ApiProvider> source)
         {
-            var ids = new HashSet<int>();
-            foreach (ApiProvider provider in destination) ids.Add(provider.ID);
-            foreach (ApiProvider provider in source)
-                if (ids.Add(provider.ID)) destination.Add(provider);
+            var providersById = new SortedDictionary<int, ApiProvider>();
+            foreach (ApiProvider provider in destination) providersById.Add(provider.ID, provider);
+            // 同号外置项是完整的 Provider，未定义的地址族无需拼接内置实现。
+            foreach (ApiProvider provider in source) providersById[provider.ID] = provider;
+            destination.Clear();
+            foreach (ApiProvider provider in providersById.Values) destination.Add(provider);
         }
 
         private static void TryWriteError(string configPath, Exception ex)
@@ -723,6 +719,10 @@ namespace NetInfoCheckerX
             string name = call.Name;
             if (!SupportedFunctions.Contains(name))
                 throw new FormatException("不支持的方法: " + call.Name);
+            if (name == "MessageBox" && call.Arguments.Count != 1)
+                throw new FormatException("MessageBox 需要 1 个参数");
+            if (name == "Debug" && call.Arguments.Count != 3)
+                throw new FormatException("Debug 需要 3 个参数");
             foreach (Expression argument in call.Arguments) ValidateExpression(argument);
         }
 
@@ -890,7 +890,7 @@ namespace NetInfoCheckerX
             {
                 string transport = ScriptRequestTransport.Normalize(
                     GetStringProperty(request, "transport", variables, false) ?? "HTTP");
-                if (timeoutMs > 0 && transport == "HTTP")
+                if (timeoutMs > 0 && transport == "HTTP" && !string.IsNullOrWhiteSpace(cookieWarmup))
                 {
                     timeout = new CancellationTokenSource(timeoutMs);
                     linked = CancellationTokenSource.CreateLinkedTokenSource(token, timeout.Token);
@@ -928,21 +928,25 @@ namespace NetInfoCheckerX
                     for (int attempt = 0; attempt < attempts; attempt++)
                     {
                         effectiveToken.ThrowIfCancellationRequested();
-                        await HttpHelper.SendWithCookiesAsync(
+                        await HttpHelper.SendHttpAsync(
                             cookieWarmup, effectiveToken, cookies,
-                            forceIPv4: forceIPv4, forceIPv6: forceIPv6, bindIP: bindIP);
+                            useCurlUA: useCurlUA, useRandomUA: useRandomUA,
+                            forceIPv4: forceIPv4, forceIPv6: forceIPv6, bindIP: bindIP,
+                            timeoutMs: timeoutMs);
+                        effectiveToken.ThrowIfCancellationRequested();
                         if (!string.IsNullOrWhiteSpace(ensureCookieName) &&
                             cookies.GetCookies(host)[ensureCookieName] == null)
                         {
                             cookies.Add(host, new Cookie(ensureCookieName,
                                 Guid.NewGuid().ToString("D").ToLowerInvariant()));
                         }
-                        last = await HttpHelper.SendWithCookiesAsync(
+                        last = await HttpHelper.SendHttpAsync(
                             url, effectiveToken, cookies, method, postData,
                             headers.Count == 0 ? null : headers,
                             useCurlUA: useCurlUA, useRandomUA: useRandomUA, encoding: encoding,
                             forceIPv4: forceIPv4, forceIPv6: forceIPv6,
-                            bindIP: bindIP, responseHeaderName: responseHeader);
+                            bindIP: bindIP, responseHeaderName: responseHeader, timeoutMs: timeoutMs);
+                        effectiveToken.ThrowIfCancellationRequested();
                         if (string.IsNullOrWhiteSpace(successJsonPath) ||
                             string.Equals(TextHelper.ExtractJsonValue(last, successJsonPath),
                                 "true", StringComparison.OrdinalIgnoreCase))
@@ -951,11 +955,16 @@ namespace NetInfoCheckerX
                     return last;
                 }
 
-                return await HttpHelper.SendAsync(
-                    url, effectiveToken, method, postData,
+                return await HttpHelper.SendHttpAsync(
+                    url, token, null, method, postData,
                     headers.Count == 0 ? null : headers,
                     useCurlUA, useRandomUA, encoding, forceIPv4, forceIPv6,
-                    bindIP, responseHeader);
+                    bindIP, responseHeader, timeoutMs: timeoutMs);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && timeout != null &&
+                timeout.IsCancellationRequested)
+            {
+                return "请求超时。";
             }
             finally
             {
@@ -1643,16 +1652,19 @@ namespace NetInfoCheckerX
                 {
                     if (IsIdentifier("ipv4"))
                     {
+                        if (provider.IPv4 != null) throw Error("Provider 重复定义 ipv4");
                         MoveNext();
                         provider.IPv4 = ParseEndpoint("IPv4");
                     }
                     else if (IsIdentifier("ipv6"))
                     {
+                        if (provider.IPv6 != null) throw Error("Provider 重复定义 ipv6");
                         MoveNext();
                         provider.IPv6 = ParseEndpoint("IPv6");
                     }
                     else if (IsIdentifier("use"))
                     {
+                        if (provider.GeoReference != null) throw Error("Provider 重复定义 use");
                         MoveNext();
                         provider.GeoReference = ReadName();
                         ExpectSymbol(";");
