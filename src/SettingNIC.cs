@@ -252,10 +252,9 @@ namespace NetInfoCheckerX
             var mainForm = Application.OpenForms["Form1"];
             if (mainForm != null)
             {
-                mainForm.Activated += (s2, e2) =>
-                {
-                    _ = ApplyNICThemeAsync();
-                };
+                EventHandler refreshTheme = (s2, e2) => _ = ApplyNICThemeAsync();
+                mainForm.Activated += refreshTheme;
+                Disposed += (s2, e2) => mainForm.Activated -= refreshTheme;
             }
         }
 
