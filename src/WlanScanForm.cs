@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Windows.Forms.DataVisualization.Charting;
@@ -29,6 +30,24 @@ namespace NetInfoCheckerX
         private string frontBssid;
         private Image loadedAvatar;
 
+        [DllImport("user32.dll")]
+        public static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll")]
+        public static extern bool SendMessage(IntPtr hwnd, int wMsg, int wParam, int lParam);
+
+        private const int WM_SYSCOMMAND = 0x0112;
+        private const int SC_MOVE = 0xF010;
+        private const int HTCAPTION = 0x0002;
+
+        private void MyMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                ReleaseCapture();
+                SendMessage(this.Handle, WM_SYSCOMMAND, SC_MOVE + HTCAPTION, 0);
+            }
+        }
         public WlanScanForm()
         {
             InitializeComponent();
@@ -80,10 +99,10 @@ namespace NetInfoCheckerX
                 frontBssid = null;
                 DrawPlot();
             }
-            if (tabs.SelectedTab == accessPage) hotspotView.Checked = true;
-            else if (tabs.SelectedTab == channelPage) channelView.Checked = true;
-            else if (tabs.SelectedTab == plotPage) frequencyView.Checked = true;
-            else settingsView.Checked = true;
+            if (tabs.SelectedTab == accessPage) { hotspotView.Checked = true; bands.Enabled = false; }
+            else if (tabs.SelectedTab == channelPage) { channelView.Checked = true; bands.Enabled = true; }
+            else if (tabs.SelectedTab == plotPage) { frequencyView.Checked = true; bands.Enabled = true; }
+            else { settingsView.Checked = true; bands.Enabled = false; }
             DrawAnalysis();
         }
 
@@ -433,16 +452,18 @@ namespace NetInfoCheckerX
             if (!detailWindows.TryGetValue(hotspot.Mac, out WlanDetailForm detail))
             {
                 detail = new WlanDetailForm(hotspot.Mac);
-                detail.UpdateReading(hotspot, !retained.ContainsKey(hotspot.Mac));
                 detailWindows.Add(hotspot.Mac, detail);
                 detail.FormClosed += DetailClosed;
+                detail.UpdateReading(hotspot, !retained.ContainsKey(hotspot.Mac));
                 detail.Show();
             }
             else
             {
-                if (detail.WindowState == FormWindowState.Minimized) detail.WindowState = FormWindowState.Normal;
-                detail.Activate();
+                detail.UpdateReading(hotspot, !retained.ContainsKey(hotspot.Mac));
             }
+
+            if (detail.WindowState == FormWindowState.Minimized) detail.WindowState = FormWindowState.Normal;
+            detail.Activate();
         }
 
         private void DetailClosed(object sender, FormClosedEventArgs e)
@@ -494,10 +515,24 @@ namespace NetInfoCheckerX
 
         private void AxisChanged(object sender, EventArgs e)
         {
+            if (axisMax.Value - axisMin.Value < 20)
+            {
+                if (sender == axisMin)
+                {
+                    if (axisMax.Value - axisMin.Value < 20)
+                        axisMin.Value = Math.Max(axisMin.Minimum, axisMax.Value - 20);
+                }
+                else
+                {
+                    if (axisMax.Value - axisMin.Value < 20)
+                        axisMax.Value = Math.Min(axisMax.Maximum, axisMin.Value + 20);
+                }
+            }
+
             if (axisMin.Value >= axisMax.Value)
             {
-                if (sender == axisMin) axisMin.Value = axisMax.Value - 1;
-                else axisMax.Value = axisMin.Value + 1;
+                if (sender == axisMin) axisMin.Value = axisMax.Value - 20;
+                else axisMax.Value = axisMin.Value + 20;
                 return;
             }
             if (tabs.SelectedTab == plotPage) DrawPlot();
@@ -671,9 +706,11 @@ namespace NetInfoCheckerX
 
                 if (selected == "5 GHz")
                 {
-                    // 🌟 上半部分：左列 36-64，右列 149-165
-                    var topLeft = frequencies.Where(pair => pair.Key >= 36 && pair.Key <= 64).OrderBy(p => p.Key).ToList();
-                    var topRight = frequencies.Where(pair => pair.Key >= 149 && pair.Key <= 165).OrderBy(p => p.Key).ToList();
+                    // 🌟 过滤掉 165 以上的信道，只保留合规信道
+                    var validFrequencies = frequencies.Where(pair => pair.Key <= 165).ToDictionary(pair => pair.Key, pair => pair.Value);
+
+                    var topLeft = validFrequencies.Where(pair => pair.Key >= 36 && pair.Key <= 64).OrderBy(p => p.Key).ToList();
+                    var topRight = validFrequencies.Where(pair => pair.Key >= 149 && pair.Key <= 165).OrderBy(p => p.Key).ToList();
 
                     int maxUpperRows = Math.Max(topLeft.Count, topRight.Count);
                     while (topLeft.Count < maxUpperRows) topLeft.Add(default);
@@ -683,17 +720,9 @@ namespace NetInfoCheckerX
                     upperChannels.AddRange(topLeft);
                     upperChannels.AddRange(topRight);
 
-                    // 🌟 下半部分：收集所有下半区信道 (100-144 以及 169-177)
-                    var lowerEntries = frequencies.Where(pair => (pair.Key >= 100 && pair.Key <= 144) || (pair.Key >= 169 && pair.Key <= 177)).OrderBy(p => p.Key).ToList();
+                    // 下半部分：100-144
+                    var lowerEntries = validFrequencies.Where(pair => pair.Key >= 100 && pair.Key <= 144).OrderBy(p => p.Key).ToList();
 
-                    // 在 144 和 169 之间插入一个空位 (default)
-                    int insertIndex = lowerEntries.FindIndex(p => p.Key >= 169);
-                    if (insertIndex >= 0)
-                        lowerEntries.Insert(insertIndex, default);
-                    else
-                        lowerEntries.Add(default);
-
-                    // 渲染上下两部分
                     AddChannelRows(upperChannels.ToArray(), groups, relevant, false);
                     if (upperChannels.Any() && lowerEntries.Any()) channels.Rows.Add();
                     AddChannelRows(lowerEntries.ToArray(), groups, relevant, false);
@@ -754,6 +783,34 @@ namespace NetInfoCheckerX
             var range = SelectedPlotRange();
             var area = chart.ChartAreas[0];
             chart.Series.Clear();
+
+            Color[] palette = { Color.DodgerBlue, Color.MediumSeaGreen, Color.DarkOrange, Color.MediumOrchid,
+                Color.Crimson, Color.DarkCyan, Color.Goldenrod, Color.SlateBlue };
+
+            // 🌟 筛选出符合频段、信道范围、且信号强度在设置范围内的热点
+            var visible = hotspots.Where(h => h.Band == bandName &&
+                                             h.Channel >= range.Min && h.Channel <= range.Max &&
+                                             h.Signal >= (double)axisMin.Value && h.Signal <= (double)axisMax.Value)
+                .Select((ap, i) => new { Ap = ap, Color = palette[i % palette.Length] }) // 注意：如果你的代码里 palette 是在类里定义的，直接用；若在方法内，确保能访问
+                .OrderBy(item => item.Ap.Mac == frontBssid)
+                .ToList();
+
+            // 🌟 如果没有符合条件的热点，显示居中提示
+            if (visible.Count == 0)
+            {
+                chart.Titles.Clear();
+                var title = chart.Titles.Add($"\n\n\n\n没有符合条件的热点喵qwq\n\n({bandName}、{range.Min}-{range.Max}信道、{axisMin.Value}~{axisMax.Value}dBm)");
+                title.Alignment = ContentAlignment.MiddleCenter;
+                title.ForeColor = ForeColor;
+                title.Font = new Font("微软雅黑", 11F, FontStyle.Regular);
+                SizePlot();
+                return;
+            }
+            else
+            {
+                chart.Titles.Clear(); // 有热点时清空提示标题
+            }
+
             area.AxisX.Maximum = double.NaN;
             area.AxisX.Minimum = range.Min - 2;
             area.AxisX.Maximum = range.Max + 2;
@@ -763,12 +820,12 @@ namespace NetInfoCheckerX
             area.AxisY.Minimum = (double)axisMin.Value;
             area.AxisY.Maximum = (double)axisMax.Value;
             SizePlot();
-            Color[] palette = { Color.DodgerBlue, Color.MediumSeaGreen, Color.DarkOrange, Color.MediumOrchid,
-                Color.Crimson, Color.DarkCyan, Color.Goldenrod, Color.SlateBlue };
-            var visible = hotspots.Where(h => h.Band == bandName && h.Signal >= area.AxisY.Minimum)
+
+            var visibleWithColor = hotspots.Where(h => h.Band == bandName && h.Signal >= area.AxisY.Minimum)
                 .Select((ap, i) => new { Ap = ap, Color = palette[i % palette.Length] })
                 .OrderBy(item => item.Ap.Mac == frontBssid);
-            foreach (var item in visible)
+
+            foreach (var item in visibleWithColor)
             {
                 var ap = item.Ap;
                 Color color = item.Color;
@@ -783,7 +840,6 @@ namespace NetInfoCheckerX
                     AddPlotSegment(ap, ap.SecondCenter, radius, peak, color, detail, range, false);
             }
         }
-
         private void SizePlot()
         {
             CenterRangePanel();
@@ -797,13 +853,41 @@ namespace NetInfoCheckerX
             area.InnerPlotPosition = new ElementPosition(left, 5, 99 - left, 95 - bottom);
 
             var range = SelectedPlotRange();
-            int xStep = plotRanges.Length == 0 ? 1 : 4;
-            double xPixelsPerTick = chart.ClientSize.Width * (99 - left) / 100 * xStep / (range.Max - range.Min + 4);
+
+            bool is24G = bands.SelectedIndex == 0;
+            double mainStep = is24G ? 1.0 : 4.0;
+            double halfStep = is24G ? 0.5 : 2.0;
+
+            double xPixelsPerTick = chart.ClientSize.Width * (99 - left) / 100 * halfStep / (range.Max - range.Min + 4);
             int xLabelWidth = TextRenderer.MeasureText(range.Max.ToString(), area.AxisX.LabelStyle.Font).Width;
-            int xStride = Math.Max(1, (int)Math.Ceiling((xLabelWidth + 2) / xPixelsPerTick));
+            int xStride = Math.Max(1, (int)Math.Ceiling((xLabelWidth + 2) / (xPixelsPerTick * 2)));
+
             area.AxisX.CustomLabels.Clear();
-            for (int ch = range.Min; ch <= range.Max; ch += xStep * xStride)
-                area.AxisX.CustomLabels.Add(ch - 0.5, ch + 0.5, ch.ToString(), 0, LabelMarkStyle.None);
+
+            // 🌟 强力稳妥版：显式生成主刻度，并在每个主刻度之间手动插入中间短刻度
+            int mainIndex = 0;
+            for (double ch = range.Min; ch <= range.Max; ch += mainStep)
+            {
+                int intCh = (int)Math.Round(ch);
+
+                // 1. 添加主信道（带数字标签或按密度隐藏文字）
+                if (mainIndex % xStride == 0)
+                {
+                    area.AxisX.CustomLabels.Add(ch - halfStep, ch + halfStep, intCh.ToString(), 0, LabelMarkStyle.None);
+                }
+                else
+                {
+                    area.AxisX.CustomLabels.Add(ch - halfStep, ch + halfStep, "", 0, LabelMarkStyle.None);
+                }
+                mainIndex++;
+
+                // 2. 如果还没到终点，在当前主信道和下一个主信道之间手动塞一个中间刻度（如 38, 42 或 151）
+                double nextCh = ch + mainStep;
+                if (nextCh <= range.Max)
+                {
+                    area.AxisX.CustomLabels.Add(ch + halfStep, nextCh - halfStep, "", 0, LabelMarkStyle.None);
+                }
+            }
 
             int ySpan = Math.Max(1, (int)(axisMax.Value - axisMin.Value));
             int yStep = ySpan >= 40 ? 10 : ySpan >= 15 ? 5 : ySpan >= 6 ? 2 : 1;
@@ -867,6 +951,8 @@ namespace NetInfoCheckerX
         {
             this.MinimumSize = this.Size;
             lblVersion.Text = Global.exeName + " " + Global.Version;
+            this.MouseDown += MyMouseDown;
+            avatar.MouseDown += MyMouseDown;
         }
 
         private void HideHover(object sender, ScrollEventArgs e)
