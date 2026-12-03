@@ -948,7 +948,7 @@ namespace NetInfoCheckerX
         private void AddMappingRow(Mapping mapping, int number)
         {
             // Open.NAT 将租期为 0 的映射的 Expiration 设为读取时刻。
-            string expiry = mapping.Lifetime == 0 ? "永久" : mapping.Expiration.ToLocalTime().ToString();
+            string expiry = mapping.Lifetime == 0 ? "0" : mapping.Expiration.ToLocalTime().ToString();
             int index = dataGridView1.Rows.Add(number, mapping.PrivateIP, mapping.PrivatePort,
                 mapping.PublicPort, mapping.Protocol.ToString().ToUpper(), expiry, mapping.Description);
             dataGridView1.Rows[index].Tag = mapping;
