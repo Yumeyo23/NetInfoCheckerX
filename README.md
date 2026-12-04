@@ -43,6 +43,7 @@ Next Generation of [NetInfoChecker](https://github.com/Yumeyo23/NetInfoChecker) 
 
 - 查询/记录本机外网IP、地理位置（支持自行编辑需使用的API）
 - 修改本机网卡(IPv4/DHCPv6/SLAAC/DNS（v4v6）/MAC地址（需驱动支持）/跃点数/系统代理)
+- WLAN热点扫描(信号强度/SSID/BSSID/MAC地址/详细带宽/信道/站点数/信号质量/TPC功率/WPS模式/规范/MU-MIMO/地区/加密/广播名称/广播信息/运行时长/DITM周期/短GI支持/MCS/NSS/LDPC纠错/漫游信标/最低速率/扩展信息/信道统计表/频率柱状图)
 - 多出口测试(简洁版/全能版/教育网/SpeedTest.Net)
 - NAT类型测试，带详细设置和测试日志供Debug
 - NATMAP映射工具GUI
@@ -118,6 +119,8 @@ Next Generation of [NetInfoChecker](https://github.com/Yumeyo23/NetInfoChecker) 
 ## 核心功能大图预览
 
 <img width="3000" height="1875" alt="核心功能261020_06##" src="https://github.com/user-attachments/assets/1653ef5e-a636-462a-bd77-8e5d3249cd88" />
+
+<img width="3000" height="1875" alt="核心功能261205_06## png" src="https://github.com/user-attachments/assets/c12f90e7-8aa2-43c3-9f29-53a3a1be817f" />
 
 <img width="3000" height="1875" alt="核心功能260917_07##" src="https://github.com/user-attachments/assets/ba870425-43d4-4b95-9d00-88ac1bd5a84d" />
 
