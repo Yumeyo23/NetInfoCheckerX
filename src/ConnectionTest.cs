@@ -205,7 +205,7 @@ namespace NetInfoCheckerX
                         btn.BackColor = btnDarkBack;
                         btn.FlatStyle = FlatStyle.Flat;
                         btn.FlatAppearance.BorderColor = Color.DimGray;
-                        btn.FlatAppearance.MouseOverBackColor = Global.Yumeyo;
+                        btn.FlatAppearance.MouseOverBackColor = Global.Yumeyo2;
                     }
                 }
             }
@@ -797,7 +797,7 @@ namespace NetInfoCheckerX
         }
 
         private async Task DoConnectAsync(IPAddress targetAddress, int port, IPAddress localAddress, int interval,
-            int maxTry, int maxFail, CancellationToken token, long runId, Task startSignal)
+            int maxTry, int maxFail, int timeoutMilliseconds, CancellationToken token, long runId, Task startSignal)
         {
             await startSignal.ConfigureAwait(false);
 
@@ -819,7 +819,7 @@ namespace NetInfoCheckerX
 
                     socket.Bind(new IPEndPoint(localAddress, 0));
 
-                    bool connected = await ConnectWithTimeoutAsync(socket, targetAddress, port, 2000, token)
+                    bool connected = await ConnectWithTimeoutAsync(socket, targetAddress, port, timeoutMilliseconds, token)
                         .ConfigureAwait(false);
 
                     if (connected && socket.Connected)
@@ -863,11 +863,12 @@ namespace NetInfoCheckerX
         private Task StartTestingEngine(IPAddress targetAddress, int port, int maxTry, int maxFail, int threads,
             int interval, IPAddress localAddress, CancellationToken token, long runId, Task startSignal)
         {
+            int timeoutMilliseconds = AppSettings.ConnectionTestTimeoutSeconds * 1000;
             var workers = new Task[threads];
             for (int i = 0; i < threads; i++)
             {
-                workers[i] = DoConnectAsync(targetAddress, port, localAddress, interval, maxTry, maxFail, token, runId,
-                    startSignal);
+                workers[i] = DoConnectAsync(targetAddress, port, localAddress, interval, maxTry, maxFail,
+                    timeoutMilliseconds, token, runId, startSignal);
             }
             return Task.WhenAll(workers);
         }
@@ -1066,17 +1067,27 @@ namespace NetInfoCheckerX
             }
         }
 
+        private static readonly (string Family, string Protocol)[] DynamicPortProfiles =
+        {
+            ("ipv4", "tcp"), ("ipv4", "udp"), ("ipv6", "tcp"), ("ipv6", "udp")
+        };
+
         private void btnUnlockTCPUDP_Click(object sender, EventArgs e)
         {
-            var (currentStart, currentNum) = GetSystemDynamicPortRange();
-            bool isUnlocked = currentNum > 16384;
+            const int unlockedStart = 1025;
+            const int unlockedCount = 64511;
+            bool isUnlocked = DynamicPortProfiles.All(profile =>
+            {
+                var range = ReadDynamicPortRange(profile.Family, profile.Protocol);
+                return range.HasValue && range.Value.start == unlockedStart && range.Value.num == unlockedCount;
+            });
 
             if (isUnlocked)
             {
                 string restoreMsg = "当前系统连接数大于默认，还原默认吗？\n（若当前未解锁到最大，请还原一次后再次解锁）";
                 if (MessageBox.Show(restoreMsg, "操作确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
                 {
-                    ExecuteNetshCommand("int ipv4 set dynamicport tcp start=49152 num=16384 & netsh int ipv4 set dynamicport udp start=49152 num=16384");
+                    if (!TrySetDynamicPortRanges(49152, 16384)) return;
                     MessageBox.Show("已恢复系统默认连接数设置", "操作成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
             }
@@ -1085,7 +1096,7 @@ namespace NetInfoCheckerX
                 if (MessageBox.Show("解锁系统默认TCP/UDP连接数到64511 (最大值)？\n\n注意：此处解锁的是Windows对单张网卡的限制，\n若您要测试超过单张网卡最大值的连接数，\n请多开本窗口并选择不同网卡开启测试", "操作确认",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
                 {
-                    ExecuteNetshCommand("int ipv4 set dynamicport tcp start=1025 num=64511 & netsh int ipv4 set dynamicport udp start=1025 num=64511");
+                    if (!TrySetDynamicPortRanges(unlockedStart, unlockedCount)) return;
                     MessageBox.Show("已解锁最大连接数设置", "操作成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
             }
@@ -1094,33 +1105,68 @@ namespace NetInfoCheckerX
             CloudControl.ApplyDevTitle(this);
         }
 
-        private void ExecuteNetshCommand(string netshArgs)
+        private bool TrySetDynamicPortRanges(int start, int count)
+        {
+            string commands = string.Join(" && ", DynamicPortProfiles.Select(profile =>
+                $"netsh int {profile.Family} set dynamicport {profile.Protocol} start={start} num={count}"));
+            int? exitCode = ExecuteNetshCommand(commands);
+            if (!exitCode.HasValue) return false;
+
+            var errors = new System.Collections.Generic.List<string>();
+            if (exitCode.Value != 0)
+                errors.Add($"netsh 退出码 {exitCode.Value}");
+
+            foreach (var profile in DynamicPortProfiles)
+            {
+                string name = profile.Family.ToUpperInvariant() + " " + profile.Protocol.ToUpperInvariant();
+                var range = ReadDynamicPortRange(profile.Family, profile.Protocol);
+                if (!range.HasValue)
+                    errors.Add($"{name} 无法读取当前范围");
+                else if (range.Value.start != start || range.Value.num != count)
+                    errors.Add($"{name} 当前从 {range.Value.start} 开始，共 {range.Value.num} 个端口");
+            }
+
+            if (errors.Count == 0) return true;
+
+            MessageBox.Show("未能确认四项设置均已生效。\r\n" + string.Join("\r\n", errors),
+                "动态端口设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+
+        private int? ExecuteNetshCommand(string commands)
         {
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c netsh " + netshArgs)
+                ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/d /c " + commands)
                 {
                     Verb = "runas",
                     WindowStyle = ProcessWindowStyle.Hidden,
                     UseShellExecute = true
                 };
-                Process p = Process.Start(psi);
-                p?.WaitForExit();
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) return -1;
+                    p.WaitForExit();
+                    return p.ExitCode;
+                }
             }
             catch (Exception ex)
             {
                 MessageBox.Show($"{ex}", "设置出错了", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+            return null;
         }
 
         private (int start, int num) GetSystemDynamicPortRange()
         {
-            int start = 49152;
-            int num = 16384;
+            return ReadDynamicPortRange("ipv4", "tcp") ?? (49152, 16384);
+        }
 
+        private static (int start, int num)? ReadDynamicPortRange(string family, string protocol)
+        {
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo("netsh", "int ipv4 show dynamicport tcp")
+                ProcessStartInfo psi = new ProcessStartInfo("netsh", $"int {family} show dynamicport {protocol}")
                 {
                     RedirectStandardOutput = true,
                     UseShellExecute = false,
@@ -1130,19 +1176,23 @@ namespace NetInfoCheckerX
 
                 using (Process p = Process.Start(psi))
                 {
+                    if (p == null) return null;
                     string output = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit();
+                    if (p.ExitCode != 0) return null;
 
-                    var matches = System.Text.RegularExpressions.Regex.Matches(output, @":\s*(\d+)");
-                    if (matches.Count >= 2)
+                    var matches = System.Text.RegularExpressions.Regex.Matches(output, @"[:：]\s*(\d+)");
+                    if (matches.Count >= 2 &&
+                        int.TryParse(matches[0].Groups[1].Value, out int start) &&
+                        int.TryParse(matches[1].Groups[1].Value, out int num))
                     {
-                        int.TryParse(matches[0].Groups[1].Value, out start);
-                        int.TryParse(matches[1].Groups[1].Value, out num);
+                        return (start, num);
                     }
                 }
             }
             catch { /* 报错则返回默认值 */ }
 
-            return (start, num);
+            return null;
         }
 
         private void label1_MouseDown(object sender, MouseEventArgs e)
@@ -1239,6 +1289,11 @@ namespace NetInfoCheckerX
                 this.Text = $"最大连接数测试(TCP) ✧ NICX ({memInfo})";
                 CloudControl.ApplyDevTitle(this);
             }
+        }
+
+        private void label1_DoubleClick(object sender, EventArgs e)
+        {
+            ComboItemPicker.SelectItem(comboServer, "连接数测试服务器");
         }
     }
 }
