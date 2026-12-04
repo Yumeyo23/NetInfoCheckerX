@@ -1,11 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Windows.Forms.DataVisualization.Charting;
+using HotspotKey = System.ValueTuple<System.ValueTuple<string, string, int>, uint>;
+using WlanConnection = System.ValueTuple<System.ValueTuple<string, string, int>, int>;
 
 namespace NetInfoCheckerX
 {
@@ -14,8 +18,8 @@ namespace NetInfoCheckerX
         private List<WlanHotspot> hotspots = new List<WlanHotspot>();
         private Task<IPv4ScanVendorDatabase> vendorLoad;
         private bool showingPreview;
-        private readonly Dictionary<string, WlanHotspot> retained = new Dictionary<string, WlanHotspot>();
-        private readonly Dictionary<string, WlanDetailForm> detailWindows = new Dictionary<string, WlanDetailForm>();
+        private readonly Dictionary<HotspotKey, WlanHotspot> retained = new Dictionary<HotspotKey, WlanHotspot>();
+        private readonly Dictionary<HotspotKey, WlanDetailForm> detailWindows = new Dictionary<HotspotKey, WlanDetailForm>();
         private readonly System.Diagnostics.Stopwatch scanInterval = new System.Diagnostics.Stopwatch();
         private string baseTitle;
         private DateTime? lastScan;
@@ -27,8 +31,26 @@ namespace NetInfoCheckerX
         private object hoverTarget;
         private Control hoverOwner;
         private string hoverText;
-        private string frontBssid;
+        private HotspotKey? highlightedHotspot;
         private Image loadedAvatar;
+        private readonly ContextMenuStrip gridCopyMenu;
+        private readonly ToolStripItem copyCellItem, copyRowItem;
+        private readonly DataGridViewColumn[] fitContentColumns;
+        private readonly Timer connectionTimer;
+        private HashSet<WlanConnection> connections = new HashSet<WlanConnection>();
+        private HashSet<HotspotKey> connectedHotspots = new HashSet<HotspotKey>();
+        private Font connectedRowFont;
+        private bool checkingConnection;
+        private DataGridViewRow accessSpacerRow;
+        private bool updatingAccess, fitQueued;
+        private bool spacerColumnMoveQueued;
+        private bool loadingSettings;
+        private string channelTableBand;
+        private readonly (double Min, double Max)[] channelColorRanges = new (double, double)[4];
+        private readonly CheckBox[] channelColorChoices;
+        private bool updatingChannelColors;
+        private const string IniSection = "WlanScanSettings";
+        private static string IniPath => Path.Combine(Application.StartupPath, "NetInfoCheckerX.ini");
 
         [DllImport("user32.dll")]
         public static extern bool ReleaseCapture();
@@ -39,6 +61,7 @@ namespace NetInfoCheckerX
         private const int WM_SYSCOMMAND = 0x0112;
         private const int SC_MOVE = 0xF010;
         private const int HTCAPTION = 0x0002;
+        private const int WM_SETREDRAW = 0x000B;
 
         private void MyMouseDown(object sender, MouseEventArgs e)
         {
@@ -51,7 +74,29 @@ namespace NetInfoCheckerX
         public WlanScanForm()
         {
             InitializeComponent();
+            channelColorChoices = new[] { colorCoverageCount, colorPrimaryCount, colorStationCount, colorUtilization, colorStrongestSignal };
+            foreach (var choice in channelColorChoices) choice.CheckedChanged += ChannelColorChanged;
+            colorAllChannels.Click += ToggleAllChannelColors;
+            connectionTimer = new Timer(components) { Interval = 2000 };
+            connectionTimer.Tick += RefreshConnections;
             rangeButtons = new[] { range1, range2, range3, range4 };
+            fitContentColumns = new[] { signal, ssid, mac, band, channel, streams, width };
+            access.Scroll += (_, args) =>
+            {
+                if (args.ScrollOrientation == ScrollOrientation.VerticalScroll) QueueFitAccessColumns();
+            };
+            access.SizeChanged += (_, args) => QueueFitAccessColumns();
+            access.VisibleChanged += (_, args) => QueueFitAccessColumns();
+            access.Sorted += (_, args) => MoveAccessSpacerToBottom();
+            access.ColumnDisplayIndexChanged += (_, args) => QueueAccessSpacerToRight();
+            gridCopyMenu = new ContextMenuStrip(components);
+            copyCellItem = gridCopyMenu.Items.Add("复制单元格", null, CopyGridText);
+            copyRowItem = gridCopyMenu.Items.Add("复制热点", null, CopyGridText);
+            access.CellMouseUp += CopyGridOnRightClick;
+            channels.CellMouseUp += CopyGridOnRightClick;
+            access.CellMouseDoubleClick += AccessDoubleClick;
+            AddAccessSpacerRow();
+            access.Sort(signal, System.ComponentModel.ListSortDirection.Descending);
         }
 
         internal static Image CopyMainAvatar(PictureBox target)
@@ -85,18 +130,12 @@ namespace NetInfoCheckerX
             ranges.Left = Math.Max(0, (plotPage.ClientSize.Width - ranges.Width) / 2);
         }
 
-        private void ChannelGridSizeChanged(object sender, EventArgs e)
-        {
-            if (plotRanges != null && ChannelGroupCount() != channels.Columns.GetColumnCount(DataGridViewElementStates.Visible) / 3)
-                DrawAnalysis();
-        }
-
         private void SelectedPageChanged(object sender, EventArgs e)
         {
             if (plotRanges == null) return;
-            if (tabs.SelectedTab != plotPage && frontBssid != null)
+            if (tabs.SelectedTab != plotPage && highlightedHotspot.HasValue)
             {
-                frontBssid = null;
+                highlightedHotspot = null;
                 DrawPlot();
             }
             if (tabs.SelectedTab == accessPage) { hotspotView.Checked = true; bands.Enabled = false; }
@@ -114,26 +153,101 @@ namespace NetInfoCheckerX
             loadedAvatar = CopyMainAvatar(avatar);
             hoverTimer.Interval = Math.Max(1, toolTip1.InitialDelay);
             scan.Enabled = false;
-            bands.SelectedIndex = 0;
+            LoadSettings();
             RetentionChanged(this, EventArgs.Empty);
-            Rectangle workArea = Screen.FromControl(this).WorkingArea;
-            Size = new Size(Math.Min(Width, workArea.Width), Math.Min(Height, workArea.Height));
             // Keep ordinary selectable pages in the Visual Studio designer.
             tabs.Appearance = TabAppearance.FlatButtons;
             tabs.SizeMode = TabSizeMode.Fixed;
             tabs.ItemSize = new Size(0, 1);
             tabs.TabStop = false;
-            foreach (DataGridViewColumn column in channels.Columns)
-            {
-                column.SortMode = DataGridViewColumnSortMode.NotSortable;
-                column.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
-                column.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
-                if (column.Index % 3 == 2) column.DividerWidth = 2;
-            }
             ApplyTheme();
             SizeGrids();
             AutoChanged(this, EventArgs.Empty);
+            connectionTimer.Start();
+            RefreshConnections(this, EventArgs.Empty);
             CloudControl.UsedTimesCounter("WLANScan");
+        }
+
+        private void LoadSettings()
+        {
+            var read = IniFileHelper.ReadSnapshot(IniPath, 128);
+            int ReadInt(string key, int fallback) =>
+                int.TryParse(read(IniSection, key, ""), out int value) ? value : fallback;
+            bool ReadBool(string key, bool fallback) =>
+                bool.TryParse(read(IniSection, key, ""), out bool value) ? value : fallback;
+            int ReadNumber(NumericUpDown input) =>
+                Math.Max((int)input.Minimum, Math.Min((int)input.Maximum, ReadInt(input.Name, (int)input.Value)));
+
+            loadingSettings = true;
+            autoScan.Checked = ReadBool("AutoScan", autoScan.Checked);
+            removeOld.Checked = ReadBool("RemoveOld", removeOld.Checked);
+            seconds.Value = ReadNumber(seconds);
+            timeoutSeconds.Value = ReadNumber(timeoutSeconds);
+            expirySeconds.Value = ReadNumber(expirySeconds);
+            int lower = ReadNumber(axisMin), upper = ReadNumber(axisMax);
+            if (upper - lower >= 20)
+            {
+                axisMin.Value = lower;
+                axisMax.Value = upper;
+            }
+            foreach (var choice in channelColorChoices) choice.Checked = ReadBool(choice.Name, true);
+            loadingSettings = false;
+            ChannelColorChanged(this, EventArgs.Empty);
+
+            int bandIndex = ReadInt("Band", 0);
+            bands.SelectedIndex = bandIndex >= 0 && bandIndex < bands.Items.Count ? bandIndex : 0;
+
+            var location = new Point(ReadInt("X", Left), ReadInt("Y", Top));
+            int savedWidth = ReadInt("Width", 0), savedHeight = ReadInt("Height", 0);
+            bool hasSavedBounds = savedWidth > 0 && savedHeight > 0;
+            Rectangle workArea = (hasSavedBounds ? Screen.FromPoint(location) : Screen.FromControl(this)).WorkingArea;
+            MinimumSize = new Size(Math.Min(Width, workArea.Width), Math.Min(Height, workArea.Height));
+            if (!hasSavedBounds) return;
+
+            int width = Math.Max(MinimumSize.Width, Math.Min(workArea.Width, savedWidth));
+            int height = Math.Max(MinimumSize.Height, Math.Min(workArea.Height, savedHeight));
+            StartPosition = FormStartPosition.Manual;
+            SetBounds(Math.Max(workArea.Left, Math.Min(location.X, workArea.Right - width)),
+                Math.Max(workArea.Top, Math.Min(location.Y, workArea.Bottom - height)), width, height);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            base.OnFormClosing(e);
+            if (e.Cancel || baseTitle == null) return;
+            Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            var values = new Dictionary<string, string>
+            {
+                ["X"] = bounds.X.ToString(),
+                ["Y"] = bounds.Y.ToString(),
+                ["Width"] = bounds.Width.ToString(),
+                ["Height"] = bounds.Height.ToString(),
+                ["Band"] = bands.SelectedIndex.ToString(),
+                ["AutoScan"] = autoScan.Checked.ToString(),
+                ["RemoveOld"] = removeOld.Checked.ToString(),
+            };
+            foreach (var input in new[] { seconds, timeoutSeconds, expirySeconds, axisMin, axisMax })
+                values[input.Name] = ((int)input.Value).ToString();
+            foreach (var choice in channelColorChoices) values[choice.Name] = choice.Checked.ToString();
+            IniFileHelper.WriteValues(IniSection, IniPath, values);
+        }
+
+        private void ToggleAllChannelColors(object sender, EventArgs e)
+        {
+            bool enabled = colorAllChannels.CheckState != CheckState.Checked;
+            updatingChannelColors = true;
+            foreach (var choice in channelColorChoices) choice.Checked = enabled;
+            updatingChannelColors = false;
+            ChannelColorChanged(sender, e);
+        }
+
+        private void ChannelColorChanged(object sender, EventArgs e)
+        {
+            if (loadingSettings || updatingChannelColors) return;
+            int enabled = channelColorChoices.Count(choice => choice.Checked);
+            colorAllChannels.CheckState = enabled == 0 ? CheckState.Unchecked :
+                enabled == channelColorChoices.Length ? CheckState.Checked : CheckState.Indeterminate;
+            channels.Invalidate();
         }
 
         protected override void OnActivated(EventArgs e)
@@ -144,6 +258,7 @@ namespace NetInfoCheckerX
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            connectionTimer.Stop();
             foreach (var detail in detailWindows.Values.ToArray()) detail.Close();
             base.OnFormClosed(e);
         }
@@ -234,6 +349,7 @@ namespace NetInfoCheckerX
                 axis.LabelStyle.ForeColor = axis.TitleForeColor = axis.LineColor = text;
                 axis.MajorGrid.LineColor = axis.MajorTickMark.LineColor = line;
             }
+            area.AxisX.MinorGrid.LineColor = light ? Color.FromArgb(233, 233, 233) : Color.FromArgb(62, 62, 62);
             foreach (var series in chart.Series) series.LabelForeColor = text;
         }
 
@@ -278,7 +394,8 @@ namespace NetInfoCheckerX
                 if (IsDisposed) return;
                 adapters.Items.Clear();
                 adapters.Items.AddRange(items.ToArray());
-                if (items.Count > 0) adapters.SelectedIndex = Math.Max(0, items.FindIndex(a => previous != null && a.Id == previous.Id));
+                if (items.Count > 0)
+                    adapters.SelectedIndex = previous == null ? 0 : Math.Max(0, items.FindIndex(a => a.Id == previous.Id));
                 if (items.Count == 0 || previous == null || previous.Id != ((WlanAdapter)adapters.SelectedItem).Id) ClearResults();
                 if (items.Count == 0) settingsView.Checked = true;
                 status.Text = items.Count == 0 ? "未找到无线网卡。连接或启用网卡后可刷新。" : "就绪";
@@ -297,11 +414,14 @@ namespace NetInfoCheckerX
 
         private void ClearResults()
         {
-            frontBssid = null;
+            highlightedHotspot = null;
             showingPreview = false;
             retained.Clear();
             hotspots.Clear();
+            connectedHotspots.Clear();
             access.Rows.Clear();
+            AddAccessSpacerRow();
+            if (access.SortedColumn == null) access.Sort(signal, System.ComponentModel.ListSortDirection.Descending);
             DrawAnalysis();
         }
 
@@ -327,7 +447,7 @@ namespace NetInfoCheckerX
 
         private void AutoChanged(object sender, EventArgs e)
         {
-            if (baseTitle == null) return;
+            if (baseTitle == null || loadingSettings) return;
             scanInterval.Restart();
             timer.Enabled = autoScan.Checked;
             UpdateScanTitle();
@@ -361,6 +481,7 @@ namespace NetInfoCheckerX
 
         private void RetentionChanged(object sender, EventArgs e)
         {
+            if (loadingSettings) return;
             expirySeconds.Enabled = removeOld.Checked;
             expiryTimer.Enabled = removeOld.Checked && expirySeconds.Value > 0 && IsHandleCreated;
             ExpiryTick(sender, e);
@@ -382,84 +503,298 @@ namespace NetInfoCheckerX
             }
             DateTime cutoff = DateTime.UtcNow.AddSeconds(-(double)expirySeconds.Value);
             var expired = retained.Where(pair => pair.Value.LastSeen <= cutoff).Select(pair => pair.Key).ToArray();
-            foreach (string bssid in expired) retained.Remove(bssid);
+            foreach (var key in expired) retained.Remove(key);
             return expired.Length > 0;
         }
 
         private void ColorMetric(object sender, DataGridViewCellFormattingEventArgs e)
         {
-            if (!(e.Value is int value)) return;
-            bool isAccess = sender == access;
-            if (isAccess ? e.ColumnIndex != signal.Index : e.ColumnIndex % 3 != 2) return;
-            double fraction = isAccess ? (value + 90.0) / 45 : 1 - value / 8.0;
+            if (sender == channels)
+            {
+                ColorChannelMetric(e);
+                return;
+            }
+            bool connected = e.RowIndex >= 0 && access.Rows[e.RowIndex].Tag is WlanHotspot hotspot &&
+                connectedHotspots.Contains(hotspot.Key);
+            if (connected)
+            {
+                if (connectedRowFont == null) connectedRowFont = new Font(access.Font, access.Font.Style | FontStyle.Bold);
+                e.CellStyle.Font = connectedRowFont;
+            }
+            if (e.ColumnIndex != signal.Index || !(e.Value is int value)) return;
+            ApplyMetricColor(e.CellStyle, (value + 90.0) / 45);
+            if (connected)
+            {
+                e.Value = value + "※";
+                e.FormattingApplied = true;
+            }
+        }
+
+        private void ColorChannelMetric(DataGridViewCellFormattingEventArgs e)
+        {
+            int choiceIndex = e.ColumnIndex - coverageCount.Index;
+            if (e.Value == null || choiceIndex < 0 || choiceIndex >= channelColorChoices.Length ||
+                !channelColorChoices[choiceIndex].Checked) return;
+            double fraction;
+            if (e.ColumnIndex == coverageCount.Index) fraction = 1 - (int)e.Value / 8.0;
+            else
+            {
+                int index = e.ColumnIndex - primaryCount.Index;
+                var (min, max) = channelColorRanges[index];
+                if (max <= min) (min, max) = ChannelColorFallbacks[index];
+                fraction = (max - Convert.ToDouble(e.Value)) / (max - min);
+            }
+            ApplyMetricColor(e.CellStyle, fraction);
+        }
+
+        private static void ApplyMetricColor(DataGridViewCellStyle style, double fraction)
+        {
             double position = Math.Max(0, Math.Min(1, fraction)) * 3;
             Color[] colors = MetricColors;
             int segment = Math.Min(2, (int)position);
             Color start = colors[segment], end = colors[segment + 1];
             double mix = position - segment;
-            e.CellStyle.BackColor = Color.FromArgb((int)(start.R + (end.R - start.R) * mix),
+            style.BackColor = Color.FromArgb((int)(start.R + (end.R - start.R) * mix),
                 (int)(start.G + (end.G - start.G) * mix), (int)(start.B + (end.B - start.B) * mix));
-            e.CellStyle.ForeColor = Color.Black;
+            style.ForeColor = Color.Black;
+        }
+
+        private async void RefreshConnections(object sender, EventArgs e)
+        {
+            if (checkingConnection) return;
+            checkingConnection = true;
+            try
+            {
+                var current = await Task.Run(WlanScanner.Connections);
+                if (IsDisposed || connections.SetEquals(current)) return;
+                connections = current;
+                var matched = MatchConnections(hotspots.Concat(retained.Values));
+                if (connectedHotspots.SetEquals(matched)) return;
+                connectedHotspots = matched;
+                ClearHover();
+                access.Invalidate();
+                QueueFitAccessColumns();
+            }
+            finally { checkingConnection = false; }
+        }
+
+        private HashSet<HotspotKey> MatchConnections(IEnumerable<WlanHotspot> candidates)
+        {
+            var result = new HashSet<HotspotKey>();
+            foreach (var connection in connections)
+            {
+                var (network, channelNumber) = connection;
+                var matches = candidates.Where(ap => ap.Key.Network.Equals(network) &&
+                    (channelNumber <= 0 || ap.Channel == channelNumber)).Take(2).ToArray();
+                // A channel number may map to several bands. Only mark an unambiguous match.
+                if (matches.Length == 1) result.Add(matches[0].Key);
+            }
+            return result;
         }
 
         private static readonly Color[] MetricColors = { Color.LightCoral, Color.SandyBrown, Color.Khaki, Color.MediumSeaGreen };
+        private static readonly (double Min, double Max)[] ChannelColorFallbacks = { (0, 8), (0, 32), (0, 1), (-90, -45) };
 
         private void RenderAccess()
         {
             ClearHover();
             int horizontalOffset = access.HorizontalScrollingOffset;
+            int firstIndex = access.FirstDisplayedScrollingRowIndex;
+            if (access.Rows.Count == 1 && accessSpacerRow?.Index == 0) firstIndex = -1;
+            var firstRow = firstIndex >= 0 ? access.Rows[firstIndex] : null;
+            var current = access.CurrentCell;
+            var selected = access.SelectedRows.Cast<DataGridViewRow>().ToArray();
             DataGridViewColumn sortColumn = access.SortedColumn;
-            var sortOrder = access.SortOrder;
-            access.Rows.Clear();
-            lastSeen.Visible = retained.Count > 0;
-            foreach (var a in hotspots.Concat(retained.Values.OrderByDescending(ap => ap.LastSeen)))
+            var direction = access.SortOrder == SortOrder.Descending
+                ? System.ComponentModel.ListSortDirection.Descending : System.ComponentModel.ListSortDirection.Ascending;
+            var all = hotspots.Concat(retained.Values.OrderByDescending(ap => ap.LastSeen)).ToArray();
+            connectedHotspots = MatchConnections(all);
+            var live = new HashSet<HotspotKey>(all.Select(hotspot => hotspot.Key));
+            var rows = new Dictionary<HotspotKey, DataGridViewRow>();
+            bool sortChanged = false;
+            bool redraw = access.IsHandleCreated && access.Visible;
+            updatingAccess = true;
+            access.SuspendLayout();
+            if (redraw) SendMessage(access.Handle, WM_SETREDRAW, 0, 0);
+            try
             {
-                int i = access.Rows.Add(a.Signal, a.Ssid, a.Mac, a.Vendor, a.Width, a.ChannelLabel,
-                    a.Band?.Replace(" ", ""), a.Standards, a.Streams, a.Country, a.Security, a.DeviceName, a.Device, a.Uptime,
-                    a.LastSeen == default(DateTime) ? "" :
-                        a.LastSeen.ToLocalTime().ToString("MM-dd HH:mm:ss") + (retained.ContainsKey(a.Mac) ? "（历史）" : ""),
-                    a.StationCount, a.ChannelUtilization, a.LinkQuality / 100.0, a.Mode);
-                access.Rows[i].Tag = a;
-                access.Rows[i].Cells[vendor.Index].ToolTipText = a.VendorToolTip;
-                if (a.Channel > 0)
-                    access.Rows[i].Cells[channel.Index].ToolTipText = a.ChannelDetails();
-                if (!string.IsNullOrWhiteSpace(a.SupportedWidth))
-                    access.Rows[i].Cells[width.Index].ToolTipText = "支持 " + a.SupportedWidth;
-                if (!string.IsNullOrEmpty(a.StreamDetails))
-                    access.Rows[i].Cells[streams.Index].ToolTipText = a.Streams + " " + a.StreamDetails;
-                if (!string.IsNullOrEmpty(a.SecurityDetails))
-                    access.Rows[i].Cells[security.Index].ToolTipText = a.SecurityDetails;
-                string signalText = "信号：" + a.Signal + " dBm (" + a.LinkQuality + "%)";
-                access.Rows[i].Cells[device.Index].ToolTipText = string.IsNullOrEmpty(a.DeviceDetails)
-                    ? signalText : a.DeviceDetails + "\r\n" + signalText;
-                if (!string.IsNullOrEmpty(a.Uptime))
-                    access.Rows[i].Cells[uptime.Index].ToolTipText = a.Uptime + " (TSF)";
-                if (a.ChannelUtilization.HasValue)
-                    access.Rows[i].Cells[channelUtilization.Index].ToolTipText = a.ChannelUtilization.Value.ToString("0.#%");
-                access.Rows[i].Cells[quality.Index].ToolTipText = a.LinkQuality + "%";
+                lastSeen.Visible = retained.Count > 0;
+                for (int i = access.Rows.Count - 1; i >= 0; i--)
+                {
+                    var row = access.Rows[i];
+                    if (row == accessSpacerRow) continue;
+                    if (row.Tag is WlanHotspot previous && live.Contains(previous.Key))
+                        rows.Add(previous.Key, row);
+                    else
+                    {
+                        access.Rows.RemoveAt(i);
+                    }
+                }
+                for (int i = 0; i < all.Length; i++)
+                {
+                    var hotspot = all[i];
+                    string seen = hotspot.LastSeen == default(DateTime) ? "" :
+                        hotspot.LastSeen.ToLocalTime().ToString("MM-dd HH:mm:ss") + (retained.ContainsKey(hotspot.Key) ? "（历史）" : "");
+                    if (rows.TryGetValue(hotspot.Key, out var row) &&
+                        ReferenceEquals(row.Tag, hotspot) && Equals(row.Cells[lastSeen.Index].Value, seen)) continue;
+
+                    object[] values = GetHotspotRowValues(hotspot, seen);
+                    if (row == null)
+                    {
+                        int index = accessSpacerRow?.Index ?? -1;
+                        if (index < 0) index = access.Rows.Add(values);
+                        else access.Rows.Insert(index, values);
+                        row = access.Rows[index];
+                        sortChanged = true;
+                    }
+                    else
+                    {
+                        for (int col = 0; col < values.Length; col++)
+                        {
+                            var cell = row.Cells[col];
+                            if (Equals(cell.Value, values[col])) continue;
+                            cell.Value = values[col];
+                            sortChanged |= col == sortColumn?.Index;
+                        }
+                    }
+                    row.Tag = hotspot;
+                }
+
+                if (sortColumn != null && sortColumn.Visible)
+                {
+                    if (sortChanged) access.Sort(sortColumn, direction);
+                }
+                else
+                {
+                    access.Sort(signal, System.ComponentModel.ListSortDirection.Descending);
+                }
+                if (accessSpacerRow?.DataGridView != access) AddAccessSpacerRow();
+
+                if (current?.OwningRow == accessSpacerRow && all.Length > 0 && firstIndex < 0)
+                    access.CurrentCell = access.Rows[0].Cells[signal.Index];
+                else if (current?.OwningRow?.DataGridView == access && current.Visible && access.CurrentCell != current)
+                    access.CurrentCell = current;
+                foreach (var row in selected)
+                    if (row != accessSpacerRow && row.DataGridView == access) row.Selected = true;
+                if (firstIndex >= 0 && access.Rows.Count > 0)
+                {
+                    int index = firstRow.DataGridView == access ? firstRow.Index : Math.Min(firstIndex, access.Rows.Count - 1);
+                    if (index != access.FirstDisplayedScrollingRowIndex) access.FirstDisplayedScrollingRowIndex = index;
+                }
+                FitAccessColumns();
+                if (access.HorizontalScrollingOffset != horizontalOffset) access.HorizontalScrollingOffset = horizontalOffset;
             }
-            if (sortColumn != null && sortColumn.Visible && sortOrder != SortOrder.None)
-                access.Sort(sortColumn, sortOrder == SortOrder.Descending
-                    ? System.ComponentModel.ListSortDirection.Descending : System.ComponentModel.ListSortDirection.Ascending);
-            FitAccessColumns();
-            access.HorizontalScrollingOffset = horizontalOffset;
+            finally
+            {
+                access.ResumeLayout(true);
+                if (redraw)
+                {
+                    SendMessage(access.Handle, WM_SETREDRAW, 1, 0);
+                    access.Invalidate();
+                }
+                updatingAccess = false;
+            }
         }
 
-        private void AccessDoubleClick(object sender, DataGridViewCellEventArgs e)
+        private void MoveAccessSpacerToBottom()
         {
-            if (e.RowIndex < 0 || !(access.Rows[e.RowIndex].Tag is WlanHotspot hotspot)) return;
-            ClearHover();
-            if (!detailWindows.TryGetValue(hotspot.Mac, out WlanDetailForm detail))
+            if (accessSpacerRow?.DataGridView != access || accessSpacerRow.Index == access.Rows.Count - 1) return;
+            access.Rows.Remove(accessSpacerRow);
+            AddAccessSpacerRow();
+        }
+
+        private void AddAccessSpacerRow() => accessSpacerRow = access.Rows[access.Rows.Add()];
+
+        private void QueueAccessSpacerToRight()
+        {
+            if (spacerColumnMoveQueued || !IsHandleCreated || accessSpacer.DisplayIndex == access.ColumnCount - 1) return;
+            spacerColumnMoveQueued = true;
+            BeginInvoke(new Action(() =>
             {
-                detail = new WlanDetailForm(hotspot.Mac);
-                detailWindows.Add(hotspot.Mac, detail);
+                spacerColumnMoveQueued = false;
+                if (!IsDisposed) accessSpacer.DisplayIndex = access.ColumnCount - 1;
+            }));
+        }
+
+        private object[] GetHotspotRowValues(WlanHotspot hotspot, string seen)
+        {
+            var values = new object[access.ColumnCount];
+            values[signal.Index] = hotspot.Signal;
+            values[ssid.Index] = hotspot.Ssid;
+            values[mac.Index] = hotspot.Mac;
+            values[vendor.Index] = hotspot.Vendor;
+            values[band.Index] = hotspot.Band;
+            values[width.Index] = hotspot.WidthDetails();
+            values[channel.Index] = hotspot.ChannelLabel;
+            values[modes.Index] = hotspot.Standards;
+            values[streams.Index] = hotspot.Streams;
+            values[security.Index] = hotspot.Security;
+            values[country.Index] = hotspot.Country;
+            values[uptime.Index] = hotspot.Uptime;
+            values[stationCount.Index] = hotspot.StationCount;
+            values[channelUtilization.Index] = hotspot.ChannelUtilization;
+            values[quality.Index] = hotspot.LinkQuality / 100.0;
+            values[txPower.Index] = hotspot.ReportedTxPower;
+            values[bssMode.Index] = hotspot.Mode;
+            values[deviceName.Index] = hotspot.DeviceName;
+            values[device.Index] = hotspot.Device;
+            values[minimumRate.Index] = hotspot.MinimumRateDetails();
+            values[roaming.Index] = hotspot.Roaming;
+            values[beaconInterval.Index] = hotspot.BeaconIntervalMs;
+            values[dtimPeriod.Index] = hotspot.DtimPeriod;
+            values[lastSeen.Index] = seen;
+            values[shortGi.Index] = hotspot.ShortGuardIntervals;
+            values[mcsNss.Index] = hotspot.McsSummary;
+            values[ldpc.Index] = hotspot.Ldpc;
+            return values;
+        }
+
+        private void CopyGridOnRightClick(object sender, DataGridViewCellMouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Right || e.RowIndex < 0 || e.ColumnIndex < 0) return;
+            var grid = (DataGridView)sender;
+            if (grid == access && (access.Rows[e.RowIndex] == accessSpacerRow || e.ColumnIndex == accessSpacer.Index)) return;
+            if (grid == channels && grid[frequency.Index, e.RowIndex].Value == null) return;
+            var cell = grid[e.ColumnIndex, e.RowIndex];
+            ClearHover();
+            grid.ClearSelection();
+            grid.CurrentCell = cell;
+            cell.OwningRow.Selected = true;
+
+            copyRowItem.Tag = string.Join("\t", cell.OwningRow.Cells.Cast<DataGridViewCell>()
+                .Where(c => c.Visible && c.OwningColumn != accessSpacer)
+                .OrderBy(c => c.OwningColumn.DisplayIndex)
+                .Select(GridCopyValue));
+            string value = GridCopyValue(cell);
+            copyCellItem.Tag = value;
+            copyCellItem.Enabled = !string.IsNullOrEmpty(value);
+            copyRowItem.Text = grid == channels ? "复制信道" : "复制热点";
+            gridCopyMenu.Show(grid, grid.PointToClient(System.Windows.Forms.Cursor.Position));
+        }
+
+        private void CopyGridText(object sender, EventArgs e) =>
+            ClipboardHelper.TrySetText(((ToolStripItem)sender).Tag as string);
+
+        private string GridCopyValue(DataGridViewCell cell) =>
+            Convert.ToString(cell.OwningColumn == signal ? cell.Value : cell.FormattedValue);
+
+        private void AccessDoubleClick(object sender, DataGridViewCellMouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left || e.RowIndex < 0 || e.ColumnIndex == accessSpacer.Index ||
+                !(access.Rows[e.RowIndex].Tag is WlanHotspot hotspot)) return;
+            ClearHover();
+            if (!detailWindows.TryGetValue(hotspot.Key, out WlanDetailForm detail))
+            {
+                detail = new WlanDetailForm(hotspot, !retained.ContainsKey(hotspot.Key), oui =>
+                    vendorLoad?.Status == TaskStatus.RanToCompletion ? vendorLoad.Result.LookupOui(oui) : null);
+                detailWindows.Add(hotspot.Key, detail);
                 detail.FormClosed += DetailClosed;
-                detail.UpdateReading(hotspot, !retained.ContainsKey(hotspot.Mac));
-                detail.Show();
+                detail.Show(this);
+                return;
             }
             else
             {
-                detail.UpdateReading(hotspot, !retained.ContainsKey(hotspot.Mac));
+                detail.UpdateReading(hotspot, !retained.ContainsKey(hotspot.Key));
             }
 
             if (detail.WindowState == FormWindowState.Minimized) detail.WindowState = FormWindowState.Normal;
@@ -468,7 +803,7 @@ namespace NetInfoCheckerX
 
         private void DetailClosed(object sender, FormClosedEventArgs e)
         {
-            detailWindows.Remove(((WlanDetailForm)sender).Bssid);
+            detailWindows.Remove(((WlanDetailForm)sender).HotspotKey);
         }
 
         private void AccessSortCompare(object sender, DataGridViewSortCompareEventArgs e)
@@ -481,20 +816,38 @@ namespace NetInfoCheckerX
             else if (e.Column == width)
                 e.SortResult = (first.SegmentWidth * (first.SecondCenter > 0 ? 2 : 1))
                     .CompareTo(second.SegmentWidth * (second.SecondCenter > 0 ? 2 : 1));
+            else if (e.Column == minimumRate)
+            {
+                e.SortResult = Nullable.Compare(first.MinimumBasicRate ?? first.MinimumSupportedRate,
+                    second.MinimumBasicRate ?? second.MinimumSupportedRate);
+                if (e.SortResult == 0) e.SortResult = Nullable.Compare(first.MinimumSupportedRate, second.MinimumSupportedRate);
+            }
             else if (e.Column == uptime) e.SortResult = first.UptimeMinutes.CompareTo(second.UptimeMinutes);
             else if (e.Column == lastSeen) e.SortResult = first.LastSeen.CompareTo(second.LastSeen);
             else return;
 
-            if (e.SortResult == 0) e.SortResult = string.CompareOrdinal(first.Mac, second.Mac);
+            if (e.SortResult == 0) e.SortResult = first.Key.CompareTo(second.Key);
             e.Handled = true;
+        }
+
+        private void QueueFitAccessColumns()
+        {
+            if (updatingAccess || fitQueued || !IsHandleCreated || !access.Visible) return;
+            fitQueued = true;
+            BeginInvoke(new Action(() =>
+            {
+                fitQueued = false;
+                if (!IsDisposed && access.Visible) FitAccessColumns();
+            }));
         }
 
         private void FitAccessColumns()
         {
-            if (access.Rows.Count == 0) return;
-            int content = ssid.GetPreferredWidth(DataGridViewAutoSizeColumnMode.AllCellsExceptHeader, true);
-            int cap = 235 * access.DeviceDpi / 96;
-            ssid.Width = Math.Max(ssid.MinimumWidth, Math.Min(cap, content + 6));
+            foreach (var column in fitContentColumns)
+            {
+                int preferred = column.GetPreferredWidth(DataGridViewAutoSizeColumnMode.DisplayedCells, true);
+                if (column.Width != preferred) column.Width = Math.Max(column.MinimumWidth, preferred);
+            }
         }
         private void BandChanged(object sender, EventArgs e)
         {
@@ -515,6 +868,7 @@ namespace NetInfoCheckerX
 
         private void AxisChanged(object sender, EventArgs e)
         {
+            if (loadingSettings) return;
             if (axisMax.Value - axisMin.Value < 20)
             {
                 if (sender == axisMin)
@@ -569,8 +923,32 @@ namespace NetInfoCheckerX
             var grid = (DataGridView)sender;
             if (e.ColumnIndex < 0) { ClearHover(); return; }
             var cell = e.RowIndex < 0 ? grid.Columns[e.ColumnIndex].HeaderCell : grid[e.ColumnIndex, e.RowIndex];
+            if (ReferenceEquals(hoverTarget, cell)) return;
             string value = e.RowIndex < 0 ? grid.Columns[e.ColumnIndex].ToolTipText : cell.ToolTipText;
-            QueueHover(grid, cell, string.IsNullOrEmpty(value) ? Convert.ToString(cell.Value) : value);
+            if (grid == access && cell.OwningRow?.Tag is WlanHotspot hotspot)
+                value = HotspotTooltip(cell.OwningColumn, hotspot);
+            QueueHover(grid, cell, string.IsNullOrEmpty(value) ? Convert.ToString(cell.FormattedValue) : value);
+        }
+
+        private string HotspotTooltip(DataGridViewColumn column, WlanHotspot hotspot)
+        {
+            if (column == vendor) return hotspot.VendorToolTip;
+            if (column == mcsNss) return hotspot.McsDetails;
+            if (column == channel) return hotspot.ChannelDetails();
+            if (column == width) return hotspot.WidthDetails();
+            if (column == streams)
+                return string.Join("\r\n", new[]
+                {
+                    (hotspot.Streams + " " + hotspot.StreamDetails).Trim(),
+                    hotspot.MuDetails == null ? null : "MU: " + hotspot.MuDetails
+                }.Where(text => !string.IsNullOrEmpty(text)));
+            if (column == security && !string.IsNullOrWhiteSpace(hotspot.SecurityDetails))
+                return hotspot.Security + "\r\n" + hotspot.SecurityDetails;
+            if (column == device) return hotspot.DeviceDetails;
+            if (column == signal || column == quality)
+                return (connectedHotspots.Contains(hotspot.Key) ? "※ Windows 当前连接\r\n" : "") + "信号: " + hotspot.SignalDetails();
+            if (column == uptime && !string.IsNullOrEmpty(hotspot.Uptime)) return hotspot.Uptime + " (TSF)";
+            return null;
         }
 
         private void ChartHover(object sender, MouseEventArgs e)
@@ -586,8 +964,8 @@ namespace NetInfoCheckerX
             if (e.Button != MouseButtons.Left) return;
             var hit = chart.HitTest(e.X, e.Y);
             if (hit.Series == null || hit.PointIndex < 0 || hit.PointIndex >= hit.Series.Points.Count) return;
-            if (!(hit.Series.Points[hit.PointIndex].Tag is string bssid)) return;
-            frontBssid = frontBssid == bssid ? null : bssid;
+            if (!(hit.Series.Points[hit.PointIndex].Tag is HotspotKey key)) return;
+            highlightedHotspot = highlightedHotspot.HasValue && highlightedHotspot.Value.Equals(key) ? (HotspotKey?)null : key;
             DrawPlot();
         }
 
@@ -608,24 +986,24 @@ namespace NetInfoCheckerX
                 {
                     var result = WlanScanner.Scan(adapter.Id, timeoutMilliseconds, preview);
                     var vendors = await vendorLoad.ConfigureAwait(false);
-                    foreach (var item in result) vendors.Lookup(item.Mac, out item.VendorToolTip, out item.Vendor);
+                    foreach (var item in result) item.Vendor = vendors.Lookup(item.Mac, out item.VendorToolTip);
                     return result.OrderByDescending(a => a.Signal).ToList();
                 });
                 if (IsDisposed) return;
                 if (!showingPreview)
-                    foreach (var previous in hotspots) retained[previous.Mac] = previous;
+                    foreach (var previous in hotspots) retained[previous.Key] = previous;
                 showingPreview = false;
-                foreach (var current in items) retained.Remove(current.Mac);
+                foreach (var current in items) retained.Remove(current.Key);
                 RemoveExpired();
                 DateTime observed = DateTime.UtcNow;
                 lastScan = observed;
                 scanTimedOut = false;
                 foreach (var item in items) item.LastSeen = observed;
                 hotspots = items;
-                var currentByMac = items.ToDictionary(item => item.Mac);
+                var currentByKey = items.ToDictionary(item => item.Key);
                 foreach (var detail in detailWindows.Values)
                 {
-                    currentByMac.TryGetValue(detail.Bssid, out WlanHotspot latest);
+                    currentByKey.TryGetValue(detail.HotspotKey, out WlanHotspot latest);
                     detail.UpdateReading(latest, latest != null);
                 }
                 RenderAccess();
@@ -658,13 +1036,6 @@ namespace NetInfoCheckerX
             UpdateScanTitle();
         }
 
-        private int ChannelGroupCount()
-        {
-            int maxGroups = bands.SelectedIndex == 2 ? 4 : bands.SelectedIndex == 1 ? 2 : 1;
-            int groupWidth = Math.Max(1, 245 * channels.DeviceDpi / 96);
-            return Math.Max(1, Math.Min(maxGroups, channels.ClientSize.Width / groupWidth));
-        }
-
         private void DrawAnalysis()
         {
             string selected = bands.SelectedItem as string;
@@ -675,101 +1046,109 @@ namespace NetInfoCheckerX
                 return;
             }
             if (tabs.SelectedTab != channelPage) return;
-            var relevant = hotspots.Where(a => a.Band == selected && a.Channel > 0).ToList();
-            var frequencies = new SortedDictionary<int, int>();
-            if (selected == "2.4 GHz")
-                for (int n = 1; n <= 14; n++) frequencies[n] = n == 14 ? 2484 : 2407 + n * 5;
-            else if (selected == "6 GHz")
+
+            var relevant = hotspots.Where(ap => ap.Band == selected && ap.Channel > 0).ToArray();
+            var frequencies = new SortedSet<(int Frequency, int Channel)>();
+            if (selected == "2.4GHz")
             {
-                frequencies[2] = 5935;
-                for (int n = 1; n <= 233; n += 4) frequencies[n] = 5950 + n * 5;
+                for (int n = 1; n <= 13; n++) frequencies.Add((2407 + n * 5, n));
+                frequencies.Add((2484, 14));
+            }
+            else if (selected == "6GHz")
+            {
+                frequencies.Add((5935, 2));
+                for (int n = 1; n <= 233; n += 4) frequencies.Add((5950 + n * 5, n));
             }
             else
             {
-                for (int n = 36; n <= 64; n += 4) frequencies[n] = 5000 + n * 5;
-                for (int n = 100; n <= 144; n += 4) frequencies[n] = 5000 + n * 5;
-                for (int n = 149; n <= 177; n += 4) frequencies[n] = 5000 + n * 5;
+                for (int n = 36; n <= 64; n += 4) frequencies.Add((5000 + n * 5, n));
+                for (int n = 100; n <= 144; n += 4) frequencies.Add((5000 + n * 5, n));
+                for (int n = 149; n <= 177; n += 4) frequencies.Add((5000 + n * 5, n));
             }
-            foreach (var ap in relevant) frequencies[ap.Channel] = ap.Frequency;
-            channels.Rows.Clear();
-            int groups = ChannelGroupCount();
-            foreach (DataGridViewColumn column in channels.Columns)
-                column.Visible = column.Index < groups * 3;
+            foreach (var ap in relevant) frequencies.Add((ap.Frequency, ap.Channel));
 
-            if (selected == "6 GHz")
-                AddChannelRows(frequencies.ToArray(), groups, relevant, false);
-            else
+            var primary = relevant.ToLookup(ap => (ap.Frequency, ap.Channel));
+            int first = channelTableBand == selected ? channels.FirstDisplayedScrollingRowIndex : 0;
+            string firstFrequency = channelTableBand == selected && first >= 0
+                ? channels[frequency.Index, first].Value as string : null;
+            channelTableBand = selected;
+            int rowCount = frequencies.Count + 1;
+            while (channels.Rows.Count > rowCount) channels.Rows.RemoveAt(channels.Rows.Count - 1);
+            if (channels.Rows.Count < rowCount) channels.Rows.Add(rowCount - channels.Rows.Count);
+            int index = 0, anchorIndex = -1;
+            foreach (var entry in frequencies)
             {
-                var mainland = frequencies.ToLookup(entry => IsMainlandChannel(selected, entry.Value));
-                var trueEntries = mainland[true].ToArray();
-                var falseEntries = mainland[false].ToArray();
-
-                if (selected == "5 GHz")
+                var onChannel = primary[entry].ToArray();
+                var stations = onChannel.Where(ap => ap.StationCount.HasValue).Select(ap => ap.StationCount.Value).ToArray();
+                double? utilization = onChannel.Average(ap => ap.ChannelUtilization);
+                string frequencyLabel = string.Format(CultureInfo.InvariantCulture, "{0} ({1:0.000}GHz)",
+                    entry.Channel, entry.Frequency / 1000.0);
+                if (frequencyLabel == firstFrequency) anchorIndex = index;
+                object[] values =
                 {
-                    // 🌟 过滤掉 165 以上的信道，只保留合规信道
-                    var validFrequencies = frequencies.Where(pair => pair.Key <= 165).ToDictionary(pair => pair.Key, pair => pair.Value);
+                    frequencyLabel,
+                    relevant.Count(ap => ap.OverlapsChannel(entry.Frequency)),
+                    onChannel.Length == 0 ? (int?)null : onChannel.Length,
+                    stations.Length == 0 ? (int?)null : stations.Sum(),
+                    utilization,
+                    onChannel.Max(ap => (int?)ap.Signal)
+                };
+                var row = channels.Rows[index];
+                for (int col = 0; col < values.Length; col++)
+                    if (!Equals(row.Cells[col].Value, values[col])) row.Cells[col].Value = values[col];
 
-                    var topLeft = validFrequencies.Where(pair => pair.Key >= 36 && pair.Key <= 64).OrderBy(p => p.Key).ToList();
-                    var topRight = validFrequencies.Where(pair => pair.Key >= 149 && pair.Key <= 165).OrderBy(p => p.Key).ToList();
-
-                    int maxUpperRows = Math.Max(topLeft.Count, topRight.Count);
-                    while (topLeft.Count < maxUpperRows) topLeft.Add(default);
-                    while (topRight.Count < maxUpperRows) topRight.Add(default);
-
-                    var upperChannels = new List<KeyValuePair<int, int>>();
-                    upperChannels.AddRange(topLeft);
-                    upperChannels.AddRange(topRight);
-
-                    // 下半部分：100-144
-                    var lowerEntries = validFrequencies.Where(pair => pair.Key >= 100 && pair.Key <= 144).OrderBy(p => p.Key).ToList();
-
-                    AddChannelRows(upperChannels.ToArray(), groups, relevant, false);
-                    if (upperChannels.Any() && lowerEntries.Any()) channels.Rows.Add();
-                    AddChannelRows(lowerEntries.ToArray(), groups, relevant, false);
-                }
-                else
-                {
-                    AddChannelRows(trueEntries, groups, relevant, false);
-                    if (trueEntries.Any() && falseEntries.Any()) channels.Rows.Add();
-                    AddChannelRows(falseEntries, groups, relevant, true);
-                }
+                row.Cells[frequency.Index].ToolTipText = IsMainlandChannel(selected, entry.Frequency)
+                    ? "" : "超出中国大陆常规WLAN频段";
+                row.Cells[channelStations.Index].ToolTipText = onChannel.Length == 0 ? "" :
+                    $"站点数: {stations.Length}/{onChannel.Length}个热点上报";
+                row.Cells[channelUtilizationAverage.Index].ToolTipText = onChannel.Length == 0 ? "" :
+                    $"信道利用率: {onChannel.Count(ap => ap.ChannelUtilization.HasValue)}/{onChannel.Length}个热点上报";
+                index++;
             }
-            channels.Rows.Add();
+            foreach (DataGridViewCell cell in channels.Rows[index].Cells)
+            {
+                if (cell.Value != null) cell.Value = null;
+                if (cell.ToolTipText.Length != 0) cell.ToolTipText = "";
+            }
+            UpdateChannelColorRanges(index);
+            if (first >= 0 && channels.Rows.Count > 0)
+            {
+                int scrollTo = anchorIndex >= 0 ? anchorIndex : Math.Min(first, channels.Rows.Count - 1);
+                if (scrollTo != channels.FirstDisplayedScrollingRowIndex) channels.FirstDisplayedScrollingRowIndex = scrollTo;
+            }
+        }
+
+        private void UpdateChannelColorRanges(int rowCount)
+        {
+            bool changed = false;
+            for (int index = 0; index < channelColorRanges.Length; index++)
+            {
+                int column = primaryCount.Index + index;
+                double min = double.PositiveInfinity, max = double.NegativeInfinity;
+                for (int row = 0; row < rowCount; row++)
+                {
+                    object value = channels[column, row].Value;
+                    if (value == null) continue;
+                    double number = Convert.ToDouble(value);
+                    min = Math.Min(min, number);
+                    max = Math.Max(max, number);
+                }
+                if (channelColorRanges[index].Equals((min, max))) continue;
+                channelColorRanges[index] = (min, max);
+                changed = true;
+            }
+            if (changed) channels.Invalidate();
         }
 
         private static bool IsMainlandChannel(string band, int frequency)
         {
-            // MIIT [2021] No. 129, using the full nominal 20 MHz channel span.
-            if (band == "2.4 GHz") return frequency - 10 >= 2400 && frequency + 10 <= 2483.5;
-            return (frequency - 10 >= 5150 && frequency + 10 <= 5350) ||
-                (frequency - 10 >= 5725 && frequency + 10 <= 5850);
+            // MIIT [2021] No. 129, using the full nominal 20MHz channel span.
+            if (band == "2.4GHz") return frequency - 10 >= 2400 && frequency + 10 <= 2483.5;
+            return band == "5GHz" && ((frequency - 10 >= 5150 && frequency + 10 <= 5350) ||
+                (frequency - 10 >= 5725 && frequency + 10 <= 5850));
         }
 
-        private void AddChannelRows(KeyValuePair<int, int>[] frequencies, int groups,
-                    List<WlanHotspot> relevant, bool outsideMainland)
-        {
-            int rows = (frequencies.Length + groups - 1) / groups;
-            for (int row = 0; row < rows; row++)
-            {
-                var cells = new object[groups * 3];
-                for (int group = 0; group < groups; group++)
-                {
-                    int index = group * rows + row;
-                    if (index >= frequencies.Length) break;
-                    var entry = frequencies[index];
 
-                    if (entry.Key == 0) continue; // 🌟 新增：如果是空位则跳过，保持单元格空白
-
-                    cells[group * 3] = entry.Key;
-                    cells[group * 3 + 1] = entry.Value;
-                    cells[group * 3 + 2] = relevant.Count(ap => ap.OverlapsChannel(entry.Value));
-                }
-                int rowIndex = channels.Rows.Add(cells);
-                if (outsideMainland)
-                    for (int column = 0; column < cells.Length && cells[column] != null; column += 3)
-                        channels[column, rowIndex].ToolTipText = "超出中国大陆 WLAN 频段";
-            }
-        }
         private (int Min, int Max) SelectedPlotRange()
         {
             int index = Array.FindIndex(rangeButtons, button => button.Checked);
@@ -783,22 +1162,25 @@ namespace NetInfoCheckerX
             var range = SelectedPlotRange();
             var area = chart.ChartAreas[0];
             chart.Series.Clear();
+            area.AxisX.Maximum = double.NaN;
+            area.AxisX.Minimum = range.Min - 2;
+            area.AxisX.Maximum = range.Max + 2;
+            area.AxisX.Interval = bandName == "2.4GHz" ? 1 : 4;
+            area.AxisX.IntervalOffset = 2;
+            area.AxisX.MinorGrid.Enabled = bandName == "5GHz";
+            area.AxisX.MinorGrid.Interval = 4;
+            area.AxisX.MinorGrid.IntervalOffset = 0;
+            area.AxisY.Maximum = double.NaN;
+            area.AxisY.Minimum = (double)axisMin.Value;
+            area.AxisY.Maximum = (double)axisMax.Value;
 
             Color[] palette = { Color.DodgerBlue, Color.MediumSeaGreen, Color.DarkOrange, Color.MediumOrchid,
                 Color.Crimson, Color.DarkCyan, Color.Goldenrod, Color.SlateBlue };
 
-            // 🌟 筛选出符合频段、信道范围、且信号强度在设置范围内的热点
-            var visible = hotspots.Where(h => h.Band == bandName &&
-                                             h.Channel >= range.Min && h.Channel <= range.Max &&
-                                             h.Signal >= (double)axisMin.Value && h.Signal <= (double)axisMax.Value)
-                .Select((ap, i) => new { Ap = ap, Color = palette[i % palette.Length] }) // 注意：如果你的代码里 palette 是在类里定义的，直接用；若在方法内，确保能访问
-                .OrderBy(item => item.Ap.Mac == frontBssid)
-                .ToList();
-
-            // 🌟 如果没有符合条件的热点，显示居中提示
-            if (visible.Count == 0)
+            chart.Titles.Clear();
+            if (!hotspots.Any(h => h.Band == bandName && h.Channel >= range.Min && h.Channel <= range.Max &&
+                h.Signal >= area.AxisY.Minimum && h.Signal <= area.AxisY.Maximum))
             {
-                chart.Titles.Clear();
                 var title = chart.Titles.Add($"\n\n\n\n没有符合条件的热点喵qwq\n\n({bandName}、{range.Min}-{range.Max}信道、{axisMin.Value}~{axisMax.Value}dBm)");
                 title.Alignment = ContentAlignment.MiddleCenter;
                 title.ForeColor = ForeColor;
@@ -806,24 +1188,18 @@ namespace NetInfoCheckerX
                 SizePlot();
                 return;
             }
-            else
-            {
-                chart.Titles.Clear(); // 有热点时清空提示标题
-            }
-
-            area.AxisX.Maximum = double.NaN;
-            area.AxisX.Minimum = range.Min - 2;
-            area.AxisX.Maximum = range.Max + 2;
-            area.AxisX.Interval = bandName == "2.4 GHz" ? 1 : 4;
-            area.AxisX.IntervalOffset = 2;
-            area.AxisY.Maximum = double.NaN;
-            area.AxisY.Minimum = (double)axisMin.Value;
-            area.AxisY.Maximum = (double)axisMax.Value;
             SizePlot();
 
+            var selected = !highlightedHotspot.HasValue ? null : hotspots.FirstOrDefault(ap => ap.Key.Equals(highlightedHotspot.Value) &&
+                ap.Band == bandName && ap.Signal >= area.AxisY.Minimum);
+            bool hasHighlight = selected != null &&
+                (PlotSegmentVisible(selected.CenterChannel > 0 ? selected.CenterChannel : selected.Channel, selected.SegmentWidth / 10.0, range)
+                || (selected.SecondCenter > 0 && PlotSegmentVisible(selected.SecondCenter, selected.SegmentWidth / 10.0, range)));
+
+            // Assign colors before sorting so selecting a hotspot only changes its emphasis and draw order.
             var visibleWithColor = hotspots.Where(h => h.Band == bandName && h.Signal >= area.AxisY.Minimum)
                 .Select((ap, i) => new { Ap = ap, Color = palette[i % palette.Length] })
-                .OrderBy(item => item.Ap.Mac == frontBssid);
+                .OrderBy(item => highlightedHotspot.HasValue && item.Ap.Key.Equals(highlightedHotspot.Value));
 
             foreach (var item in visibleWithColor)
             {
@@ -832,12 +1208,13 @@ namespace NetInfoCheckerX
                 int center = ap.CenterChannel > 0 ? ap.CenterChannel : ap.Channel;
                 double radius = ap.SegmentWidth / 10.0;
                 double peak = Math.Min(area.AxisY.Maximum, Math.Max(area.AxisY.Minimum, ap.Signal));
-                string detail = ap.Mac + ", " + ap.Signal + " dBm";
-                if (!string.IsNullOrEmpty(ap.Width)) detail += ", " + ap.Width;
+                string detail = ap.Mac + "\r\n信号: " + ap.SignalDetails();
+                string bandwidth = ap.WidthDetails();
+                if (!string.IsNullOrEmpty(bandwidth)) detail += "\r\n频宽: " + bandwidth;
                 if (ap.Channel > 0) detail += "\r\n" + ap.ChannelDetails();
-                AddPlotSegment(ap, center, radius, peak, color, detail, range, true);
+                AddPlotSegment(ap, center, radius, peak, color, detail, range, hasHighlight);
                 if (ap.SecondCenter > 0)
-                    AddPlotSegment(ap, ap.SecondCenter, radius, peak, color, detail, range, false);
+                    AddPlotSegment(ap, ap.SecondCenter, radius, peak, color, detail, range, hasHighlight);
             }
         }
         private void SizePlot()
@@ -854,40 +1231,15 @@ namespace NetInfoCheckerX
 
             var range = SelectedPlotRange();
 
-            bool is24G = bands.SelectedIndex == 0;
-            double mainStep = is24G ? 1.0 : 4.0;
-            double halfStep = is24G ? 0.5 : 2.0;
-
-            double xPixelsPerTick = chart.ClientSize.Width * (99 - left) / 100 * halfStep / (range.Max - range.Min + 4);
+            int mainStep = bands.SelectedIndex == 0 ? 1 : 4;
+            double halfStep = mainStep / 2.0;
+            double xPixelsPerTick = chart.ClientSize.Width * (99 - left) / 100 * mainStep / (range.Max - range.Min + 4);
             int xLabelWidth = TextRenderer.MeasureText(range.Max.ToString(), area.AxisX.LabelStyle.Font).Width;
-            int xStride = Math.Max(1, (int)Math.Ceiling((xLabelWidth + 2) / (xPixelsPerTick * 2)));
+            int xStride = Math.Max(1, (int)Math.Ceiling((xLabelWidth + 2) / xPixelsPerTick));
 
             area.AxisX.CustomLabels.Clear();
-
-            // 🌟 强力稳妥版：显式生成主刻度，并在每个主刻度之间手动插入中间短刻度
-            int mainIndex = 0;
-            for (double ch = range.Min; ch <= range.Max; ch += mainStep)
-            {
-                int intCh = (int)Math.Round(ch);
-
-                // 1. 添加主信道（带数字标签或按密度隐藏文字）
-                if (mainIndex % xStride == 0)
-                {
-                    area.AxisX.CustomLabels.Add(ch - halfStep, ch + halfStep, intCh.ToString(), 0, LabelMarkStyle.None);
-                }
-                else
-                {
-                    area.AxisX.CustomLabels.Add(ch - halfStep, ch + halfStep, "", 0, LabelMarkStyle.None);
-                }
-                mainIndex++;
-
-                // 2. 如果还没到终点，在当前主信道和下一个主信道之间手动塞一个中间刻度（如 38, 42 或 151）
-                double nextCh = ch + mainStep;
-                if (nextCh <= range.Max)
-                {
-                    area.AxisX.CustomLabels.Add(ch + halfStep, nextCh - halfStep, "", 0, LabelMarkStyle.None);
-                }
-            }
+            for (int ch = range.Min; ch <= range.Max; ch += mainStep * xStride)
+                area.AxisX.CustomLabels.Add(ch - halfStep, ch + halfStep, ch.ToString(), 0, LabelMarkStyle.None);
 
             int ySpan = Math.Max(1, (int)(axisMax.Value - axisMin.Value));
             int yStep = ySpan >= 40 ? 10 : ySpan >= 15 ? 5 : ySpan >= 6 ? 2 : 1;
@@ -898,19 +1250,22 @@ namespace NetInfoCheckerX
             area.AxisY.LabelStyle.Interval = yStep * yStride;
         }
 
+        private static bool PlotSegmentVisible(int center, double radius, (int Min, int Max) range) =>
+            center + radius > range.Min - 2 && center - radius < range.Max + 2;
+
         private void AddPlotSegment(WlanHotspot ap, int center, double radius, double peak, Color color, string detail,
-            (int Min, int Max) range, bool primary)
+            (int Min, int Max) range, bool hasHighlight)
         {
-            if (center + radius <= range.Min - 2 || center - radius >= range.Max + 2) return;
-            bool highlighted = ap.Mac == frontBssid;
-            if (highlighted) color = ControlPaint.Light(color, 0.25F);
-            string name = ap.Mac + (primary ? "/1" : "/2");
+            if (!PlotSegmentVisible(center, radius, range)) return;
+            bool highlighted = hasHighlight && ap.Key.Equals(highlightedHotspot.Value);
+            Color stroke = Color.FromArgb(highlighted ? 255 : hasHighlight ? 100 : 150, color);
+            string name = "Hotspot " + chart.Series.Count;
             double baseline = (double)axisMin.Value;
             var outline = new Series(name)
             {
                 ChartType = SeriesChartType.Line,
-                Color = color,
-                BorderWidth = highlighted ? 3 : 2,
+                Color = stroke,
+                BorderWidth = (int)Math.Round((highlighted ? 7 : 2) * chart.DeviceDpi / 96.0),
                 LabelForeColor = ForeColor,
                 Tag = detail
             };
@@ -918,7 +1273,7 @@ namespace NetInfoCheckerX
             {
                 ChartType = SeriesChartType.Range,
                 YValuesPerPoint = 2,
-                Color = Color.FromArgb(highlighted ? 150 : 65, color),
+                Color = Color.FromArgb(highlighted ? 185 : hasHighlight ? 20 : 36, color),
                 Tag = detail
             };
             if (radius > 0)
@@ -941,15 +1296,15 @@ namespace NetInfoCheckerX
 
             var top = outline.Points[radius > 0 ? 2 : 1];
             top.MarkerStyle = MarkerStyle.Circle;
-            top.MarkerSize = highlighted ? 8 : 6;
-            top.Tag = ap.Mac;
+            top.MarkerSize = highlighted ? 10 : 6;
+            top.MarkerColor = stroke;
+            top.Tag = ap.Key;
             top.Label = (string.IsNullOrEmpty(ap.Ssid) ? ap.Mac : ap.Ssid.Replace("#", "＃")) + " " + ap.ChannelLabel;
             chart.Series.Add(outline);
         }
 
         private void WlanScanForm_Load(object sender, EventArgs e)
         {
-            this.MinimumSize = this.Size;
             lblVersion.Text = Global.exeName + " " + Global.Version;
             this.MouseDown += MyMouseDown;
             avatar.MouseDown += MyMouseDown;
@@ -957,7 +1312,7 @@ namespace NetInfoCheckerX
 
         private void HideHover(object sender, ScrollEventArgs e)
         {
-
+            ClearHover();
         }
     }
 
@@ -967,5 +1322,13 @@ namespace NetInfoCheckerX
     {
         public override Rectangle DisplayRectangle =>
             Appearance == TabAppearance.FlatButtons ? ClientRectangle : base.DisplayRectangle;
+    }
+
+    public sealed class WlanGridView : DataGridView
+    {
+        public WlanGridView()
+        {
+            DoubleBuffered = true;
+        }
     }
 }
