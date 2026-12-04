@@ -534,7 +534,7 @@ namespace NetInfoCheckerX
                 case "colIP": return "在线设备的 IPv4 地址；点击表头按地址排序。";
                 case "colLatency": return "ICMP 和 ARP 分别显示探测延迟；ARP 仅适用于直连网段。";
                 case "colMAC": return "直连设备的 MAC 地址；跨网段通常无法获取。";
-                case "colVendor": return "来自 oui.txt（数据库 2）和 oui.csv（数据库 1）；悬停单元格查看分行来源。";
+                case "colVendor": return "表格显示 oui.txt（数据库 2）；悬停单元格查看两个来源。";
                 case "colHostName": return "使用系统 DNS 反查的主机名，未找到时留空。";
                 case "colPorts": return "本次已发现的开放 TCP 端口；未发现时留空。";
                 default: return column.HeaderText;
@@ -587,7 +587,8 @@ namespace NetInfoCheckerX
             try
             {
                 CancellationToken token = cancellation.Token;
-                var loaded = await Task.Run(() => IPv4ScanSnapshot.Load(path, token), token);
+                string databaseDirectory = Application.StartupPath;
+                var loaded = await Task.Run(() => IPv4ScanSnapshot.Load(path, token, databaseDirectory), token);
                 if (_closing || IsDisposed || Disposing) return;
 
                 _baseline = null;
