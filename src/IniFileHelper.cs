@@ -54,14 +54,20 @@ namespace NetInfoCheckerX
                 IniDocument document;
                 lock (SyncRoot)
                     document = ReadDocument(filePath);
-                return (section, key, fallback) =>
-                {
-                    string value = document.GetValue(section, key, fallback);
-                    return value.Length <= maxLength ? value : value.Substring(0, maxLength);
-                };
+                return CreateSnapshot(document, maxLength);
             }
             catch { return (section, key, fallback) => fallback; }
         }
+
+        internal static Func<string, string, string, string> ReadTextSnapshot(string text, int maxLength) =>
+            CreateSnapshot(IniDocument.Parse(text), maxLength);
+
+        private static Func<string, string, string, string> CreateSnapshot(IniDocument document, int maxLength) =>
+            (section, key, fallback) =>
+            {
+                string value = document.GetValue(section, key, fallback);
+                return value.Length <= maxLength ? value : value.Substring(0, maxLength);
+            };
 
         private static IniDocument ReadDocument(string filePath)
         {
@@ -83,7 +89,12 @@ namespace NetInfoCheckerX
                 {
                     var document = IniDocument.Parse(ReadText(filePath, out _));
                     foreach (var item in values)
-                        document.SetValue(section, item.Key, SanitizeValue(item.Value));
+                    {
+                        if (item.Value == null)
+                            document.DeleteValue(section, item.Key);
+                        else
+                            document.SetValue(section, item.Key, SanitizeValue(item.Value));
+                    }
                     SaveDocument(filePath, document);
                 }
                 return true;
