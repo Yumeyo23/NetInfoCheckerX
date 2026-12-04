@@ -1866,7 +1866,7 @@ namespace NetInfoCheckerX
             };
         }
 
-        private static byte[] BuildUdpTracePacket(IPAddress srcIp, IPAddress dstIp,
+        internal static byte[] BuildUdpTracePacket(IPAddress srcIp, IPAddress dstIp,
             int srcPort, int dstPort, int ttl, ushort probeId)
         {
             byte[] payload = GetUdpPayload(dstPort, probeId);
