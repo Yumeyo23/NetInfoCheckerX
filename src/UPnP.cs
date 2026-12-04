@@ -20,7 +20,8 @@ namespace NetInfoCheckerX
 {
     public partial class UPnP : Form
     {
-        private int _refreshCountdown = 120;
+        private const string WindowTitle = "UPnP控制台 ✧ NetInfoCheckerX";
+        private int _refreshCountdown;
         private NatDevice _device;
         private CancellationTokenSource _discoveryCancellation;
         private int _discoveryGeneration;
@@ -310,7 +311,7 @@ namespace NetInfoCheckerX
             _discoveryCancellation = cancellation;
             CancellationToken token = cancellation.Token;
             _device = null;
-            timer1.Stop();
+            ApplyAutoRefreshSetting();
             _isDiscovering = true;
             _updatingServerSelection = true;
             comboUPnPServer.Items.Clear();
@@ -543,7 +544,7 @@ namespace NetInfoCheckerX
             return devices;
         }
 
-        private static string GetSsdpHeaderValue(string response, string headerName)
+        internal static string GetSsdpHeaderValue(string response, string headerName)
         {
             string[] lines = response.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
             foreach (string line in lines)
@@ -840,6 +841,7 @@ namespace NetInfoCheckerX
                 c.Enabled = isEnabled;
             }
             UpdateServerControls();
+            UpdateAutoRefreshTimer();
         }
 
         private void UpdateServerControls()
@@ -873,6 +875,7 @@ namespace NetInfoCheckerX
             RestoreDelAllButton();
             if (_device == null)
             {
+                ApplyAutoRefreshSetting();
                 ShowServerPrompt("请先选择 UPnP 服务器，再操作映射。");
                 UpdateServerControls();
                 return;
@@ -882,8 +885,7 @@ namespace NetInfoCheckerX
             {
                 await RefreshListInternal();
                 if (IsDisposed || Disposing) return;
-                ResetTimer();
-                timer1.Start();
+                ApplyAutoRefreshSetting();
             }
             finally
             {
@@ -1104,7 +1106,6 @@ namespace NetInfoCheckerX
                     if (createdCount > 0)
                     {
                         btnCreate.Text = errors.Count == 0 ? "创建完毕" : "部分完成";
-                        timer1.Start();
                         await RefreshListInternal();
 
                         _suppressNameUpdate = true;
@@ -1351,7 +1352,7 @@ namespace NetInfoCheckerX
             _discoveryGeneration++;
             _isDiscovering = false;
             _device = null;
-            timer1.Stop();
+            ApplyAutoRefreshSetting();
             _isConfirmingDelete = _isConfirmingDeleteAll = false;
             _updatingServerSelection = true;
             comboUPnPServer.Items.Clear();
@@ -1370,7 +1371,7 @@ namespace NetInfoCheckerX
             pictureBox1.MouseDown += MyMouseDown;
             ApplyUPnPTheme();
             InitIpLists();
-            ResetTimer();
+            ApplyAutoRefreshSetting();
             comboTime.SelectedIndex = 2;
 
             comboCilentIP.SelectedIndexChanged += (s, ea) => UpdateMappingName();
@@ -1433,9 +1434,9 @@ namespace NetInfoCheckerX
 
         private async void timer1_Tick(object sender, EventArgs e)
         {
-            if (_isDiscovering || _controlsBusy || _device == null) return;
+            if (_isDiscovering || _controlsBusy || _device == null || AppSettings.UPnPRefreshSeconds == 0) return;
             _refreshCountdown--;
-            this.Text = $"UPnP控制台 ✧ NetInfoCheckerX | 自动刷新倒计时: {_refreshCountdown}秒";
+            UpdateAutoRefreshTitle();
 
             if (_refreshCountdown <= 0)
             {
@@ -1445,14 +1446,30 @@ namespace NetInfoCheckerX
                 {
                     await RefreshListInternal();
                     if (IsDisposed || Disposing) return;
-                    ResetTimer();
-                    timer1.Start();
+                    ApplyAutoRefreshSetting();
                 }
                 finally { if (!IsDisposed && !Disposing) ToggleControls(true); }
             }
         }
 
-        private void ResetTimer() => _refreshCountdown = 120;
+        internal void ApplyAutoRefreshSetting()
+        {
+            timer1.Stop();
+            _refreshCountdown = AppSettings.UPnPRefreshSeconds;
+            UpdateAutoRefreshTimer();
+        }
+
+        private void UpdateAutoRefreshTimer()
+        {
+            timer1.Enabled = _device != null && !_controlsBusy && !_isDiscovering && AppSettings.UPnPRefreshSeconds > 0;
+            UpdateAutoRefreshTitle();
+        }
+
+        private void UpdateAutoRefreshTitle()
+        {
+            Text = AppSettings.UPnPRefreshSeconds == 0 ? WindowTitle + " | 自动刷新已关闭" :
+                _device == null ? WindowTitle : $"{WindowTitle} | 自动刷新倒计时: {_refreshCountdown}秒";
+        }
 
         private int GetLifetimeInSeconds(string s)
         {
