@@ -24,6 +24,8 @@ namespace NetInfoCheckerX
         private string baseTitle;
         private DateTime? lastScan;
         private bool scanTimedOut;
+        private bool scanFailed;
+        private int scanGeneration;
         private bool busy;
         private bool adapterChangePending;
         private RadioButton[] rangeButtons;
@@ -80,7 +82,7 @@ namespace NetInfoCheckerX
             connectionTimer = new Timer(components) { Interval = 2000 };
             connectionTimer.Tick += RefreshConnections;
             rangeButtons = new[] { range1, range2, range3, range4 };
-            fitContentColumns = new[] { signal, ssid, mac, band, channel, streams, width };
+            fitContentColumns = new[] { signal, ssid, mac, band, channel, streams, uptime };
             access.Scroll += (_, args) =>
             {
                 if (args.ScrollOrientation == ScrollOrientation.VerticalScroll) QueueFitAccessColumns();
@@ -184,6 +186,9 @@ namespace NetInfoCheckerX
             seconds.Value = ReadNumber(seconds);
             timeoutSeconds.Value = ReadNumber(timeoutSeconds);
             expirySeconds.Value = ReadNumber(expirySeconds);
+            filterCached.Checked = ReadBool(filterCached.Name, filterCached.Checked);
+            cacheAgeSeconds.Value = ReadNumber(cacheAgeSeconds);
+            cacheAgeSeconds.Enabled = filterCached.Checked;
             int lower = ReadNumber(axisMin), upper = ReadNumber(axisMax);
             if (upper - lower >= 20)
             {
@@ -225,8 +230,9 @@ namespace NetInfoCheckerX
                 ["Band"] = bands.SelectedIndex.ToString(),
                 ["AutoScan"] = autoScan.Checked.ToString(),
                 ["RemoveOld"] = removeOld.Checked.ToString(),
+                [filterCached.Name] = filterCached.Checked.ToString(),
             };
-            foreach (var input in new[] { seconds, timeoutSeconds, expirySeconds, axisMin, axisMax })
+            foreach (var input in new[] { seconds, timeoutSeconds, expirySeconds, cacheAgeSeconds, axisMin, axisMax })
                 values[input.Name] = ((int)input.Value).ToString();
             foreach (var choice in channelColorChoices) values[choice.Name] = choice.Checked.ToString();
             IniFileHelper.WriteValues(IniSection, IniPath, values);
@@ -312,7 +318,7 @@ namespace NetInfoCheckerX
                 page.BackColor = BackColor;
                 page.ForeColor = text;
             }
-            foreach (Control input in new Control[] { adapters, bands, seconds, timeoutSeconds, expirySeconds, axisMin, axisMax })
+            foreach (Control input in new Control[] { adapters, bands, seconds, timeoutSeconds, expirySeconds, cacheAgeSeconds, axisMin, axisMax })
             {
                 input.BackColor = surface;
                 input.ForeColor = text;
@@ -397,7 +403,8 @@ namespace NetInfoCheckerX
                 if (items.Count > 0)
                     adapters.SelectedIndex = previous == null ? 0 : Math.Max(0, items.FindIndex(a => a.Id == previous.Id));
                 if (items.Count == 0 || previous == null || previous.Id != ((WlanAdapter)adapters.SelectedItem).Id) ClearResults();
-                if (items.Count == 0) settingsView.Checked = true;
+                scanFailed = items.Count == 0;
+                scanTimedOut = false;
                 status.Text = items.Count == 0 ? "未找到无线网卡。连接或启用网卡后可刷新。" : "就绪";
             }
             catch (Exception ex)
@@ -406,7 +413,8 @@ namespace NetInfoCheckerX
                 adapters.Items.Clear();
                 ClearResults();
                 status.Text = ex.Message;
-                settingsView.Checked = true;
+                scanFailed = true;
+                scanTimedOut = false;
             }
             finally { if (!IsDisposed) SetBusy(false); }
             if (!IsDisposed && adapters.SelectedItem != null) ScanSelected(this, EventArgs.Empty);
@@ -466,8 +474,9 @@ namespace NetInfoCheckerX
         {
             if (baseTitle == null) return;
             string title = baseTitle;
-            bool hasResult = scanTimedOut || lastScan.HasValue;
-            if (hasResult) title += " | 已刷新(" + (scanTimedOut ? "超时" : lastScan.Value.ToLocalTime().ToString("HH:mm:ss")) + ")";
+            bool hasResult = scanFailed || scanTimedOut || lastScan.HasValue;
+            if (scanFailed) title += " | 扫描失败";
+            else if (hasResult) title += " | 已刷新(" + (scanTimedOut ? "超时" : lastScan.Value.ToLocalTime().ToString("HH:mm:ss")) + ")";
             if (busy) title += hasResult ? " 扫描中" : " | 扫描中";
             else if (autoScan.Checked && adapters.SelectedItem != null)
             {
@@ -598,7 +607,7 @@ namespace NetInfoCheckerX
         private void RenderAccess()
         {
             ClearHover();
-            int horizontalOffset = access.HorizontalScrollingOffset;
+            var horizontalView = CaptureAccessHorizontalView();
             int firstIndex = access.FirstDisplayedScrollingRowIndex;
             if (access.Rows.Count == 1 && accessSpacerRow?.Index == 0) firstIndex = -1;
             var firstRow = firstIndex >= 0 ? access.Rows[firstIndex] : null;
@@ -681,12 +690,12 @@ namespace NetInfoCheckerX
                     int index = firstRow.DataGridView == access ? firstRow.Index : Math.Min(firstIndex, access.Rows.Count - 1);
                     if (index != access.FirstDisplayedScrollingRowIndex) access.FirstDisplayedScrollingRowIndex = index;
                 }
-                FitAccessColumns();
-                if (access.HorizontalScrollingOffset != horizontalOffset) access.HorizontalScrollingOffset = horizontalOffset;
+                FitAccessColumns(preserveHorizontalView: false);
             }
             finally
             {
                 access.ResumeLayout(true);
+                RestoreAccessHorizontalView(horizontalView);
                 if (redraw)
                 {
                     SendMessage(access.Handle, WM_SETREDRAW, 1, 0);
@@ -841,14 +850,40 @@ namespace NetInfoCheckerX
             }));
         }
 
-        private void FitAccessColumns()
+        private void FitAccessColumns(bool preserveHorizontalView = true)
         {
+            if (!access.Visible) return;
+            var horizontalView = preserveHorizontalView ? CaptureAccessHorizontalView() : default;
             foreach (var column in fitContentColumns)
             {
-                int preferred = column.GetPreferredWidth(DataGridViewAutoSizeColumnMode.DisplayedCells, true);
-                if (column.Width != preferred) column.Width = Math.Max(column.MinimumWidth, preferred);
+                var mode = column == uptime ? DataGridViewAutoSizeColumnMode.AllCells : DataGridViewAutoSizeColumnMode.DisplayedCells;
+                int preferred = Math.Max(column.MinimumWidth, column.GetPreferredWidth(mode, true));
+                if (column.Width != preferred) column.Width = preferred;
             }
+            if (preserveHorizontalView) RestoreAccessHorizontalView(horizontalView);
         }
+
+        private (DataGridViewColumn Column, int HiddenWidth, int Offset) CaptureAccessHorizontalView()
+        {
+            int index = access.FirstDisplayedScrollingColumnIndex;
+            return (index >= 0 ? access.Columns[index] : null, access.FirstDisplayedScrollingColumnHiddenWidth,
+                access.HorizontalScrollingOffset);
+        }
+
+        private void RestoreAccessHorizontalView((DataGridViewColumn Column, int HiddenWidth, int Offset) view)
+        {
+            int offset = view.Offset;
+            if (view.Column != null && view.Column.Visible && !view.Column.Frozen)
+            {
+                offset = Math.Min(view.HiddenWidth, view.Column.Width - 1);
+                foreach (DataGridViewColumn column in access.Columns)
+                    if (column.Visible && !column.Frozen && column.DisplayIndex < view.Column.DisplayIndex)
+                        offset += column.Width;
+            }
+            if (access.HorizontalScrollingOffset != offset) access.HorizontalScrollingOffset = offset;
+        }
+
+        private void CacheFilterChanged(object sender, EventArgs e) => cacheAgeSeconds.Enabled = filterCached.Checked;
         private void BandChanged(object sender, EventArgs e)
         {
             if (rangeButtons == null) return;
@@ -974,63 +1009,108 @@ namespace NetInfoCheckerX
             var adapter = adapters.SelectedItem as WlanAdapter;
             if (busy || adapters.DroppedDown || adapter == null) return;
             int timeoutMilliseconds = (int)timeoutSeconds.Value * 1000;
-            IProgress<List<WlanHotspot>> preview = hotspots.Count == 0
-                ? new Progress<List<WlanHotspot>>(ShowScanPreview) : null;
+            int maxAgeSeconds = filterCached.Checked ? (int)cacheAgeSeconds.Value : 0;
+            int generation = ++scanGeneration;
             SetBusy(true);
             status.Text = "正在扫描 " + adapter.Description + "…";
             try
             {
                 if (vendorLoad == null || vendorLoad.IsFaulted)
                     vendorLoad = Task.Run(() => IPv4ScanVendorDatabase.Load(Application.StartupPath));
-                var items = await Task.Run(async () =>
+                Task<IPv4ScanVendorDatabase> vendorLookup = vendorLoad;
+                IProgress<List<WlanHotspot>> preview = hotspots.Count == 0 ? new Progress<List<WlanHotspot>>(cached =>
+                    ShowScanPreview(cached, generation, maxAgeSeconds, vendorLookup)) : null;
+                var result = await Task.Run(async () =>
                 {
-                    var result = WlanScanner.Scan(adapter.Id, timeoutMilliseconds, preview);
-                    var vendors = await vendorLoad.ConfigureAwait(false);
-                    foreach (var item in result) item.Vendor = vendors.Lookup(item.Mac, out item.VendorToolTip);
-                    return result.OrderByDescending(a => a.Signal).ToList();
+                    var scanned = WlanScanner.Scan(adapter.Id, timeoutMilliseconds, preview);
+                    DateTime observed = DateTime.UtcNow;
+                    var vendors = await vendorLookup.ConfigureAwait(false);
+                    var current = PrepareScanItems(scanned, vendors, observed, maxAgeSeconds);
+                    return (Items: current, Observed: observed, FilteredCount: scanned.Count - current.Count, vendors.Warning);
                 });
                 if (IsDisposed) return;
-                if (!showingPreview)
-                    foreach (var previous in hotspots) retained[previous.Key] = previous;
-                showingPreview = false;
-                foreach (var current in items) retained.Remove(current.Key);
-                RemoveExpired();
-                DateTime observed = DateTime.UtcNow;
-                lastScan = observed;
+                var items = result.Items;
+                lastScan = result.Observed;
                 scanTimedOut = false;
-                foreach (var item in items) item.LastSeen = observed;
-                hotspots = items;
-                var currentByKey = items.ToDictionary(item => item.Key);
-                foreach (var detail in detailWindows.Values)
-                {
-                    currentByKey.TryGetValue(detail.HotspotKey, out WlanHotspot latest);
-                    detail.UpdateReading(latest, latest != null);
-                }
-                RenderAccess();
-                DrawAnalysis();
-                status.Text = string.Format("{0:HH:mm:ss} 扫描完成，共 {1} 个接入点。 {2}", DateTime.Now, items.Count,
-                    (await vendorLoad).Warning);
+                scanFailed = false;
+                foreach (var item in items)
+                    if (item.LastSeen == default) item.LastSeen = result.Observed;
+                ApplyScanResults(items);
+                status.Text = $"{result.Observed.ToLocalTime():HH:mm:ss} 扫描完成，共 {items.Count} 个接入点。" +
+                    (result.FilteredCount == 0 ? "" : $" 已过滤 {result.FilteredCount} 条过期缓存。") +
+                    (string.IsNullOrEmpty(result.Warning) ? "" : " " + result.Warning);
             }
             catch (TimeoutException ex)
             {
                 if (IsDisposed) return;
                 scanTimedOut = true;
+                scanFailed = false;
                 status.Text = ex.Message;
+            }
+            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == WlanScanner.RadioPoweredDown)
+            {
+                if (IsDisposed) return;
+                scanFailed = true;
+                scanTimedOut = false;
+                ApplyScanResults(new List<WlanHotspot>());
+                status.Text = "本机无线网卡的 Wi-Fi 已关闭。";
             }
             catch (Exception ex)
             {
                 if (IsDisposed) return;
+                scanFailed = true;
+                scanTimedOut = false;
                 status.Text = ex.Message;
-                settingsView.Checked = true;
             }
             finally { if (!IsDisposed) SetBusy(false); }
         }
 
-        private void ShowScanPreview(List<WlanHotspot> items)
+        private void ApplyScanResults(List<WlanHotspot> items)
         {
-            if (IsDisposed || !busy || hotspots.Count != 0) return;
+            if (!showingPreview)
+                foreach (var previous in hotspots) retained[previous.Key] = previous;
+            showingPreview = false;
+            foreach (var current in items) retained.Remove(current.Key);
+            RemoveExpired();
+            hotspots = items;
+            var currentByKey = items.ToDictionary(item => item.Key);
+            foreach (var detail in detailWindows.Values)
+            {
+                currentByKey.TryGetValue(detail.HotspotKey, out WlanHotspot latest);
+                detail.UpdateReading(latest, latest != null);
+            }
+            RenderAccess();
+            DrawAnalysis();
+        }
+
+        private static List<WlanHotspot> PrepareScanItems(IEnumerable<WlanHotspot> items, IPv4ScanVendorDatabase vendors,
+            DateTime observed, int maxAgeSeconds)
+        {
+            DateTime cutoff = maxAgeSeconds > 0 ? observed.AddSeconds(-maxAgeSeconds) : DateTime.MinValue;
+            var current = items.Where(item => item.LastSeen == default || item.LastSeen >= cutoff)
+                .OrderByDescending(item => item.Signal).ToList();
+            foreach (var item in current) item.Vendor = vendors.Lookup(item.Mac, out item.VendorToolTip, fallbackToIeee: true);
+            return current;
+        }
+
+        private async void ShowScanPreview(List<WlanHotspot> items, int generation, int maxAgeSeconds,
+            Task<IPv4ScanVendorDatabase> vendorLookup)
+        {
+            if (IsDisposed || !busy || generation != scanGeneration || hotspots.Count != 0) return;
+            List<WlanHotspot> preview;
+            try
+            {
+                var vendors = await vendorLookup;
+                preview = await Task.Run(() => PrepareScanItems(items, vendors, DateTime.UtcNow, maxAgeSeconds));
+            }
+            catch (Exception)
+            {
+                // The scan reports lookup failures through its normal error path.
+                return;
+            }
+            if (IsDisposed || !busy || generation != scanGeneration || hotspots.Count != 0 || preview.Count == 0) return;
             showingPreview = true;
-            hotspots = items.OrderByDescending(item => item.Signal).ToList();
+            hotspots = preview;
             RenderAccess();
             DrawAnalysis();
             UpdateScanTitle();
