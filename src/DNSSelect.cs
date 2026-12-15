@@ -128,6 +128,7 @@ namespace NetInfoCheckerX
         public DNSSelect()
         {
             InitializeComponent();
+            GuideWindows.Bind(this, lnkGuide);
         }
 
         private void DNSSelect_Load(object sender, EventArgs e)
