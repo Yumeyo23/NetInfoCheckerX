@@ -42,6 +42,7 @@ namespace NetInfoCheckerX
         public NATMapGUI()
         {
             InitializeComponent();
+            GuideWindows.Bind(this, lnkGuide, "NATMap");
             defaultTitle = Text;
             if (LicenseManager.UsageMode == LicenseUsageMode.Designtime || DesignMode) return;
             comboProtocol.SelectedIndex = 0;
