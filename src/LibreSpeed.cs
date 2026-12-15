@@ -2,12 +2,10 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -15,20 +13,14 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using EmbedIO;
 using EmbedIO.Actions;
-using QRCoder;
 
 namespace NetInfoCheckerX
 {
     public partial class LibreSpeed : Form
     {
-        private sealed class BindItem
-        {
-            public string Text { get; set; }
-            public string Value { get; set; }
-            public override string ToString() { return Text; }
-        }
-
         private WebServer _server;
+        private ServerLog _log;
+        private List<string> _testEndpoints;
         private bool _isServerRunning = false;
         private const int DefaultDownloadChunkMegabytes = 2;
         private const int MaxDownloadChunkMegabytes = 8;
@@ -84,6 +76,7 @@ namespace NetInfoCheckerX
         {
             components = new System.ComponentModel.Container();
             InitializeComponent();
+            GuideWindows.Bind(this, lnkGuide);
             InitializeStatusContextMenu();
             this.FormClosing += LibreSpeed_FormClosing;
         }
@@ -175,85 +168,7 @@ namespace NetInfoCheckerX
         private void EnsureSelectedNICValid()
         {
             string selectedText = comboServer.Text;
-            PopulateBindAddresses(selectedText);
-        }
-
-        private void PopulateBindAddresses(string preferredText = null)
-        {
-            string preferredValue = ExtractBindValue(preferredText);
-            comboServer.DataSource = null;
-            comboServer.DropDownStyle = ComboBoxStyle.DropDown;
-            comboServer.Items.Clear();
-            comboServer.Items.Add(new BindItem { Text = "Any (全部网卡)", Value = "+" });
-            comboServer.Items.Add(new BindItem { Text = "0.0.0.0 (Any)", Value = "0.0.0.0" });
-            comboServer.Items.Add(new BindItem { Text = ":: (IPv6 Any)", Value = "::" });
-
-            try
-            {
-                foreach (NicAddressInfo nicAddress in NicHelper.GetUsableIPAddresses())
-                    comboServer.Items.Add(new BindItem { Text = nicAddress.DisplayText, Value = nicAddress.AddressText });
-            }
-            catch
-            {
-            }
-
-            foreach (BindItem item in comboServer.Items)
-            {
-                if ((!string.IsNullOrEmpty(preferredText) && item.Text == preferredText) ||
-                    (!string.IsNullOrEmpty(preferredValue) && item.Value == preferredValue))
-                {
-                    comboServer.SelectedItem = item;
-                    return;
-                }
-            }
-            if (comboServer.Items.Count > 0) comboServer.SelectedIndex = 0;
-        }
-
-        private static string ExtractBindValue(string text)
-        {
-            if (string.IsNullOrWhiteSpace(text)) return null;
-            text = text.Trim();
-            if (text.StartsWith("Any", StringComparison.OrdinalIgnoreCase) || text == "+") return "+";
-            int descriptionIndex = text.IndexOf(" (", StringComparison.Ordinal);
-            if (descriptionIndex > 0) text = text.Substring(0, descriptionIndex);
-            IPAddress address;
-            return IPAddress.TryParse(text, out address) ? address.ToString() : null;
-        }
-
-        private string ResolveSelectedBindValue()
-        {
-            BindItem item = comboServer.SelectedItem as BindItem;
-            string value = item == null ? ExtractBindValue(comboServer.Text) : item.Value;
-            if (value == "+") return value;
-
-            IPAddress address;
-            if (!IPAddress.TryParse(value, out address))
-                throw new InvalidOperationException("请选择有效的监听网卡 IP。");
-
-            if (address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any))
-            {
-                IPAddress detected = NicHelper.GetDefaultLocalAddress(address.AddressFamily);
-                if (detected == null)
-                    throw new InvalidOperationException(address.AddressFamily == AddressFamily.InterNetworkV6
-                        ? "未找到可用的系统默认 IPv6 出口网卡。"
-                        : "未找到可用的系统默认 IPv4 出口网卡。");
-                value = detected.ToString();
-                SelectBindAddress(detected);
-            }
-            return value;
-        }
-
-        private void SelectBindAddress(IPAddress address)
-        {
-            foreach (BindItem item in comboServer.Items)
-            {
-                if (item.Value == address.ToString())
-                {
-                    comboServer.SelectedItem = item;
-                    return;
-                }
-            }
-            comboServer.Text = address.ToString();
+            ServerWindowControls.PopulateBindAddresses(comboServer, selectedText);
         }
 
         private void label1_MouseDown(object sender, MouseEventArgs e)
@@ -262,23 +177,9 @@ namespace NetInfoCheckerX
             EnsureSelectedNICValid();
         }
 
-        [DllImport("user32.dll")]
-        public static extern bool ReleaseCapture();
-
-        [DllImport("user32.dll")]
-        public static extern bool SendMessage(IntPtr hwnd, int wMsg, int wParam, int lParam);
-
-        private const int WM_SYSCOMMAND = 0x0112;
-        private const int SC_MOVE = 0xF010;
-        private const int HTCAPTION = 0x0002;
-
         private void MyMouseDown(object sender, MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left)
-            {
-                ReleaseCapture();
-                SendMessage(this.Handle, WM_SYSCOMMAND, SC_MOVE + HTCAPTION, 0);
-            }
+            ServerWindowControls.MoveWindowOnMouseDown(this, e);
         }
         private void LibreSpeed_Load(object sender, EventArgs e)
         {
@@ -290,7 +191,7 @@ namespace NetInfoCheckerX
 
             try
             {
-                PopulateBindAddresses();
+                ServerWindowControls.PopulateBindAddresses(comboServer);
                 CheckDlc();
                 lblStatus.Text = "初始化完成, 等待开服" + DlcSuffix;
             }
@@ -307,18 +208,19 @@ namespace NetInfoCheckerX
             _statusTimer.Start();
         }
 
-        private void btnStart_Click(object sender, EventArgs e)
+        private async void btnStart_Click(object sender, EventArgs e)
         {
+            if (_isServerRunning) { StopServer(); return; }
+
             CheckDlc();
             EnsureSelectedNICValid();
 
-            if (_isServerRunning) { StopServer(); return; }
-
+            WebServer server = null;
             try
             {
                 if (!int.TryParse(txtPort.Text, out int portInt)) { portInt = 9123; }
 
-                string selectedValue = ResolveSelectedBindValue();
+                string selectedValue = ServerWindowControls.ResolveBindValue(comboServer);
 
                 _activeClients.Clear();
                 Interlocked.Exchange(ref _bytesReceived, 0);
@@ -326,19 +228,29 @@ namespace NetInfoCheckerX
                 _lastBytesReceived = 0;
                 _lastBytesSent = 0;
 
-                StartServer(selectedValue, portInt);
+                _testEndpoints = GetTestEndpoints(selectedValue, portInt);
+                _log = ServerLog.Open(ServerLogFeature.LibreSpeed);
+                server = CreateServer(selectedValue, portInt, _log);
+                _server = server;
 
                 _isServerRunning = true;
                 btnStart.Text = "关服";
                 comboServer.Enabled = false;
                 txtPort.Enabled = false;
 
-                lblStatus.SetAddresses(FormatStatus(0, 0), "已绑定到下列网卡，可在浏览器中发起测试：",
-                    GetTestEndpoints(selectedValue, portInt), ShowAddressQr);
+                lblStatus.Text = "正在启动 HTTP 服务…";
+                _log?.Write("start", $"{selectedValue}:{portInt}");
+                await server.RunAsync();
+                if (_server == server) StopServer();
             }
             catch (Exception ex)
             {
-                lblStatus.Text = $"{ex.Message}\n{ex.StackTrace}";
+                if (server == null || _server == server)
+                {
+                    _log?.Write("error", ex.Message);
+                    StopServer();
+                    lblStatus.Text = $"{ex.Message}\n{ex.StackTrace}";
+                }
             }
         }
 
@@ -353,18 +265,19 @@ namespace NetInfoCheckerX
 
         private void StopServer()
         {
-            try
-            {
-                _server?.Dispose();
-                _server = null;
-                _isServerRunning = false;
-                _activeClients.Clear();
-                btnStart.Text = "开启";
-                lblStatus.Text = "服务已停止" + DlcSuffix;
-                comboServer.Enabled = true;
-                txtPort.Enabled = true;
-            }
-            catch { }
+            WebServer server = _server;
+            _server = null;
+            _isServerRunning = false;
+            _testEndpoints = null;
+            try { server?.Dispose(); }
+            catch (Exception ex) { _log?.Write("error", ex.Message); }
+            _log?.Close();
+            _log = null;
+            _activeClients.Clear();
+            btnStart.Text = "开启";
+            lblStatus.Text = "服务已停止" + DlcSuffix;
+            comboServer.Enabled = true;
+            txtPort.Enabled = true;
         }
 
         private void RecordClientActivity(IHttpContext ctx)
@@ -377,7 +290,7 @@ namespace NetInfoCheckerX
 
         private void StatusTimer_Tick(object sender, EventArgs e)
         {
-            if (!_isServerRunning) return;
+            if (_server?.State != WebServerState.Listening) return;
 
             long now = DateTime.UtcNow.Ticks;
             foreach (var client in _activeClients)
@@ -393,12 +306,22 @@ namespace NetInfoCheckerX
             long sendRate = Math.Max(0, sent - _lastBytesSent);
             _lastBytesReceived = received;
             _lastBytesSent = sent;
-            lblStatus.UpdateStatus(FormatStatus(sendRate, receiveRate));
+            string status = FormatStatus(sendRate, receiveRate);
+            if (_testEndpoints != null)
+            {
+                lblStatus.SetAddresses(status, "已绑定到下列网卡，可在浏览器中发起测试：",
+                    _testEndpoints, ShowAddressQr);
+                _testEndpoints = null;
+            }
+            else
+            {
+                lblStatus.UpdateStatus(status);
+            }
         }
 
         private string FormatStatus(long sendRate, long receiveRate)
         {
-            return string.Format(
+            return $"服务已开启 {ServerLog.StatusLine(_log)}\n" + string.Format(
                 "在线客户端：{0}    ↑ {1}/s    ↓ {2}/s",
                 _activeClients.Count,
                 FormatRate(sendRate),
@@ -431,81 +354,7 @@ namespace NetInfoCheckerX
         private void ShowAddressQr(string endpoint)
         {
             if (!_isServerRunning) return;
-            if (!FeatureFiles.Require(this, "测试地址二维码", "QRCoder.dll")) return;
-            DisplayAddressQr(endpoint);
-        }
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        private void DisplayAddressQr(string endpoint)
-        {
-            string url = "http://" + endpoint + "/";
-            bool isLight = Global.isThemelight;
-            try
-            {
-                using (var data = QRCodeGenerator.GenerateQrCode(url, QRCodeGenerator.ECCLevel.M))
-                using (var qr = new QRCode(data))
-                using (Bitmap image = qr.GetGraphic(1))
-                using (var font = new Font("微软雅黑", 9F))
-                using (var dialog = new Form
-                {
-                    Text = "LibreSpeed 测试二维码",
-                    Icon = Properties.Resources.WindowIcon,
-                    StartPosition = FormStartPosition.CenterParent,
-                    FormBorderStyle = FormBorderStyle.FixedDialog,
-                    MaximizeBox = false,
-                    MinimizeBox = false,
-                    ShowInTaskbar = false,
-                    BackColor = isLight ? Global.themeLight : Global.themeBlack,
-                    ForeColor = isLight ? Color.Black : Color.White,
-                    Font = font
-                })
-                {
-                    dialog.SuspendLayout();
-                    dialog.ClientSize = new Size(360, 322);
-                    dialog.AutoScaleDimensions = new SizeF(96F, 96F);
-                    dialog.AutoScaleMode = AutoScaleMode.Dpi;
-
-                    var qrView = new Panel { Dock = DockStyle.Fill };
-                    qrView.Paint += (sender, args) =>
-                    {
-                        // Draw each QR module using a whole number of screen pixels.
-                        int margin = 12 * qrView.DeviceDpi / 96;
-                        int available = Math.Min(qrView.ClientSize.Width, qrView.ClientSize.Height) - 2 * margin;
-                        int size = available / image.Width * image.Width;
-                        if (size <= 0) return;
-                        var bounds = new Rectangle((qrView.ClientSize.Width - size) / 2,
-                            (qrView.ClientSize.Height - size) / 2, size, size);
-                        args.Graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
-                        args.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
-                        args.Graphics.DrawImage(image, bounds, 0, 0, image.Width, image.Height, GraphicsUnit.Pixel);
-                    };
-                    qrView.Resize += (sender, args) => qrView.Invalidate();
-                    dialog.Controls.Add(qrView);
-                    dialog.Controls.Add(new Label
-                    {
-                        Dock = DockStyle.Bottom,
-                        Height = 48,
-                        Padding = new Padding(8, 0, 8, 6),
-                        TextAlign = ContentAlignment.MiddleCenter,
-                        Text = url
-                    });
-                    dialog.Controls.Add(new Label
-                    {
-                        Dock = DockStyle.Top,
-                        Height = 32,
-                        ForeColor = isLight ? Global.Yumeyo : Global.Yumeyo2,
-                        TextAlign = ContentAlignment.MiddleCenter,
-                        Text = "用手机扫码打开测试页面"
-                    });
-                    dialog.ResumeLayout(true);
-                    dialog.ShowDialog(this);
-                }
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, "无法生成二维码：" + ex.Message, "LibreSpeed",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+            ServerAddressQr.Show(this, "LibreSpeed 测试二维码", "http://" + endpoint + "/");
         }
 
         private static void AddTestEndpoint(IPAddress address, int port, List<string> endpoints, HashSet<string> uniqueEndpoints)
@@ -572,7 +421,7 @@ namespace NetInfoCheckerX
             ctx.Response.Headers["Expires"] = "0";
         }
 
-        private void StartServer(string ip, int port)
+        private WebServer CreateServer(string ip, int port, ServerLog log)
         {
             string url;
             if (ip == "Any" || ip == "+")
@@ -585,8 +434,9 @@ namespace NetInfoCheckerX
             var transferSlots = new SemaphoreSlim(MaxConcurrentTransfers);
             var server = new WebServer(o => o
                     .WithUrlPrefix(url)
-                    .WithMode(HttpListenerMode.EmbedIO))
-                .WithCors("*")
+                    .WithMode(HttpListenerMode.EmbedIO));
+            if (log != null) server.WithModule(new HttpServerLogModule(log));
+            server.WithCors("*")
                 .WithModule(new ActionModule("/getIP", HttpVerbs.Get, async ctx =>
                 {
                     RecordClientActivity(ctx);
@@ -653,11 +503,11 @@ namespace NetInfoCheckerX
 
             if (_dlcFolder != null)
             {
-                _server = server.WithStaticFolder("/", _dlcFolder, true);
+                server.WithStaticFolder("/", _dlcFolder, true);
             }
             else
             {
-                _server = server
+                server
                     .WithModule(new ActionModule("/speedtest_worker.js", HttpVerbs.Get, async ctx =>
                     {
                         await ServeEmbeddedResourceAsync(ctx, "NetInfoCheckerX.Resources.web.speedtest_worker.js", "application/javascript");
@@ -677,7 +527,7 @@ namespace NetInfoCheckerX
                     }));
             }
 
-            _server.RunAsync();
+            return server;
         }
     }
 }
