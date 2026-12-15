@@ -162,6 +162,8 @@ namespace NetInfoCheckerX
                     if (!catalog.GeoEndpoints.TryGetValue(definition.GeoReference, out endpoint))
                         throw new FormatException("找不到 geo 方法: " + definition.GeoReference);
 
+                    if (UsesOnlyUnavailableTransports(endpoint)) continue;
+
                     IList<GeoProvider> target;
                     switch (definition.Group.ToUpperInvariant())
                     {
@@ -616,6 +618,23 @@ namespace NetInfoCheckerX
                 ValidateEndpoint(endpoint, true);
         }
 
+        private static bool UsesOnlyUnavailableTransports(EndpointDefinition endpoint)
+        {
+            bool hasRequests = false;
+            foreach (Statement statement in endpoint.Statements)
+            {
+                if (!(statement is RequestStatement request)) continue;
+                hasRequests = true;
+                if (!request.Properties.TryGetValue("transport", out Expression expression) ||
+                    !(expression is LiteralExpression literal))
+                    return false;
+                string transport = ToText(literal.Value);
+                if (string.IsNullOrWhiteSpace(transport) || ScriptRequestTransport.IsSupported(transport))
+                    return false;
+            }
+            return hasRequests;
+        }
+
         private static void ValidateEndpoint(EndpointDefinition endpoint, bool isGeo)
         {
             if (endpoint == null) return;
@@ -645,10 +664,9 @@ namespace NetInfoCheckerX
                         if (ScriptRequestTransport.IsServiceTransport(transportName))
                         {
                             if (!request.Properties.ContainsKey("queryIP"))
-                                throw new FormatException(endpoint.Name + " 的 NextTrace request 缺少 queryIP");
+                                throw new FormatException(endpoint.Name + " 的扩展 request 缺少 queryIP");
                         }
-                        else if (literalTransport != null && !ScriptRequestTransport.IsSupported(transportName))
-                            throw new FormatException("不支持的 request transport: " + transportName);
+
                     }
                     continue;
                 }
@@ -907,16 +925,17 @@ namespace NetInfoCheckerX
                         return await ScriptRequestTransport.SendWebSocketAsync(url, message, subProtocol,
                             headers, timeoutMs, token);
                     }
-                    if (!ScriptRequestTransport.IsServiceTransport(transport))
-                        throw new FormatException("不支持的 request transport: " + transport);
+                    var extension = PrivateExtension.Current;
+                    if (extension == null || !extension.SupportsTransport(transport))
+                        return ScriptRequestTransport.Error("当前未安装支持此 request transport 的扩展：" + transport);
                     string queryIP = GetStringProperty(request, "queryIP", variables, true);
                     try
                     {
-                        return await NextTraceApiClient.QueryWithPowTimeoutAsync(transport, url, queryIP, headers, token, timeoutMs);
+                        return await extension.QueryAsync(transport, url, queryIP, headers, token, timeoutMs);
                     }
                     catch (OperationCanceledException) when (!token.IsCancellationRequested)
                     {
-                        return NextTraceApiClient.Error("查询超时，请检查网络或代理后重试");
+                        return ScriptRequestTransport.Error("查询超时，请检查网络或代理后重试");
                     }
                 }
 
