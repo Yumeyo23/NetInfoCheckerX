@@ -358,7 +358,7 @@ namespace NetInfoCheckerX
             SystemSounds.Beep.Play();
 
             string safeIp = ip.Replace(":", "%3A");
-            Process.Start($"https://www.ip138.com/iplookup.php?ip={safeIp}");
+            IpSearchBrowser.Open($"https://www.ip138.com/iplookup.php?ip={safeIp}");
         }
 
         private void lnkPing0_Click(object sender, EventArgs e)
@@ -367,7 +367,7 @@ namespace NetInfoCheckerX
             if (string.IsNullOrEmpty(ip)) return;
             SystemSounds.Beep.Play();
 
-            Process.Start($"https://ping0.cc/ip/{ip}");
+            IpSearchBrowser.Open($"https://ping0.cc/ip/{ip}");
         }
 
         private void chkTop_CheckedChanged(object sender, EventArgs e)
@@ -509,20 +509,7 @@ namespace NetInfoCheckerX
             SystemSounds.Beep.Play();
             string template = AppSettings.GetFindIPSearchUrl(e.Button == MouseButtons.Left);
             string url = AppSettings.ApplySearchIpTemplate(template, ip);
-
-            try
-            {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = url,
-                    UseShellExecute = true
-                });
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("无法打开搜索链接：" + ex.Message, "搜索失败",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+            IpSearchBrowser.Open(url);
         }
 
         private void txtResult1_TextChanged(object sender, EventArgs e)
