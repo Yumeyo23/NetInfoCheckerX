@@ -51,6 +51,8 @@ namespace NetInfoCheckerX
         private System.Windows.Forms.Timer _statusTimer;
         private bool _running;
         private volatile string _lastNetworkError;
+        private string _lastLoggedNetworkError;
+        private ServerLog _log;
         private long _bytesReceived;
         private long _bytesSent;
         private long _lastBytesReceived;
@@ -259,18 +261,20 @@ namespace NetInfoCheckerX
             Socket[] sockets = null;
             try
             {
+                _log = ServerLog.Open(ServerLogFeature.UdpGame);
                 sockets = CreateBoundSockets(item.AllInterfaces ? null : selectedAddress, port);
                 foreach (Socket socket in sockets)
                 {
                     socket.ReceiveTimeout = 500;
                     socket.SendTimeout = 500;
                 }
-                string heading = "服务已启动";
+                string heading = "测试入口：";
                 if (item.AllInterfaces)
                     heading += "\n" + string.Join("\n", sockets.Select(DescribeListeningSocket));
                 lblStatus.SetAddresses(FormatStatus(0, 0, 0), heading, GetClientEndpoints(sockets));
                 _transports = sockets.Select(socket => new UdpGameServerTransport(socket)).ToArray();
                 _lastNetworkError = null;
+                _lastLoggedNetworkError = null;
                 _cts = new CancellationTokenSource();
                 CancellationToken serverToken = _cts.Token;
                 lock (_sessionsLock) _sessions.Clear();
@@ -282,12 +286,17 @@ namespace NetInfoCheckerX
                 btnStart.Text = "关服";
                 comboServer.Enabled = false;
                 txtPort.Enabled = false;
+                ServerLog log = _log;
+                log?.Write("start", string.Join(", ", sockets.Select(DescribeListeningSocket)));
                 _receiveTask = Task.WhenAll(_transports.Select(transport =>
-                    Task.Run(() => ReceiveLoop(transport, serverToken))));
-                _sendTask = Task.Run(() => SendLoop(serverToken));
+                    Task.Run(() => ReceiveLoop(transport, serverToken, log))));
+                _sendTask = Task.Run(() => SendLoop(serverToken, log));
             }
             catch (Exception ex)
             {
+                _log?.Write("error", ex.Message);
+                _log?.Close();
+                _log = null;
                 foreach (UdpGameServerTransport transport in _transports) transport.Dispose();
                 _transports = new UdpGameServerTransport[0];
                 if (sockets != null)
@@ -396,7 +405,7 @@ namespace NetInfoCheckerX
             return endpoints.Distinct();
         }
 
-        private void ReceiveLoop(UdpGameServerTransport transport, CancellationToken token)
+        private void ReceiveLoop(UdpGameServerTransport transport, CancellationToken token, ServerLog log)
         {
             byte[] buffer = new byte[2048];
             while (!token.IsCancellationRequested)
@@ -416,7 +425,7 @@ namespace NetInfoCheckerX
                     if (!UdpGameProtocol.TryParse(buffer, length, out packet)) continue;
                     if (packet.Type == UdpGameMessageType.Hello)
                     {
-                        HandleHello(transport, packet, remote, local, token);
+                        HandleHello(transport, packet, remote, local, token, log);
                         continue;
                     }
 
@@ -426,7 +435,7 @@ namespace NetInfoCheckerX
 
                     if (packet.Type == UdpGameMessageType.Goodbye)
                     {
-                        RemoveSession(remote, local, packet.SessionId);
+                        RemoveSession(remote, local, packet.SessionId, log);
                     }
                     else if (packet.Type == UdpGameMessageType.UpstreamData)
                     {
@@ -458,7 +467,7 @@ namespace NetInfoCheckerX
         }
 
         private void HandleHello(UdpGameServerTransport transport, UdpGamePacket packet, EndPoint remote,
-            IPPacketInformation local, CancellationToken token)
+            IPPacketInformation local, CancellationToken token, ServerLog log)
         {
             string key = SessionKey(remote, local);
             ClientSession session;
@@ -484,6 +493,7 @@ namespace NetInfoCheckerX
                         UpstreamTracker = new UdpGameDirectionTracker(bufferTicks)
                     };
                     _sessions[key] = session;
+                    log?.Write("join", $"{remote} session={id} load={load} buffer={bufferTicks}");
                 }
                 else
                 {
@@ -503,14 +513,14 @@ namespace NetInfoCheckerX
             SendTo(UdpGameProtocol.CreatePacket(welcome, UdpGameProtocol.HeaderSize, null), session);
         }
 
-        private void SendLoop(CancellationToken token)
+        private void SendLoop(CancellationToken token, ServerLog log)
         {
             long interval = Math.Max(1, System.Diagnostics.Stopwatch.Frequency / UdpGameProtocol.TickRate);
             long next = System.Diagnostics.Stopwatch.GetTimestamp();
             while (!token.IsCancellationRequested)
             {
                 next += interval;
-                ClientSession[] sessions = GetActiveSessions();
+                ClientSession[] sessions = GetActiveSessions(log);
                 foreach (ClientSession session in sessions)
                 {
                     if (token.IsCancellationRequested) break;
@@ -569,13 +579,17 @@ namespace NetInfoCheckerX
             Interlocked.Add(ref _bytesSent, sent);
         }
 
-        private ClientSession[] GetActiveSessions()
+        private ClientSession[] GetActiveSessions(ServerLog log)
         {
             long now = UdpGameProtocol.NowMicroseconds();
             lock (_sessionsLock)
             {
                 foreach (string key in _sessions.Where(kv => now - kv.Value.LastSeenMicroseconds > 5000000L).Select(kv => kv.Key).ToArray())
+                {
+                    ClientSession expired = _sessions[key];
                     _sessions.Remove(key);
+                    log?.Write("timeout", $"{expired.RemoteEndPoint} session={expired.Id}");
+                }
                 return _sessions.Values.ToArray();
             }
         }
@@ -587,13 +601,17 @@ namespace NetInfoCheckerX
                 return _sessions.TryGetValue(SessionKey(remote, local), out session) && session.Id == id ? session : null;
         }
 
-        private void RemoveSession(EndPoint remote, IPPacketInformation local, uint id)
+        private void RemoveSession(EndPoint remote, IPPacketInformation local, uint id, ServerLog log)
         {
             string key = SessionKey(remote, local);
             lock (_sessionsLock)
             {
                 ClientSession session;
-                if (_sessions.TryGetValue(key, out session) && session.Id == id) _sessions.Remove(key);
+                if (_sessions.TryGetValue(key, out session) && session.Id == id)
+                {
+                    _sessions.Remove(key);
+                    log?.Write("leave", $"{remote} session={id}");
+                }
             }
         }
 
@@ -635,13 +653,21 @@ namespace NetInfoCheckerX
             }
             string status = FormatStatus(online, sendRate, receiveRate);
             string error = _lastNetworkError;
-            if (!string.IsNullOrEmpty(error)) status += "\r\n最近收发错误：" + error;
+            if (!string.IsNullOrEmpty(error))
+            {
+                status += "\r\n最近收发错误：" + error;
+                if (_log != null && error != _lastLoggedNetworkError)
+                {
+                    _log.Write("error", error);
+                    _lastLoggedNetworkError = error;
+                }
+            }
             lblStatus.UpdateStatus(status);
         }
 
-        private static string FormatStatus(int online, long sendRate, long receiveRate)
+        private string FormatStatus(int online, long sendRate, long receiveRate)
         {
-            return string.Format("在线客户端：{0}    ↑ {1}/s    ↓ {2}/s",
+            return $"服务已开启 {ServerLog.StatusLine(_log)}\n" + string.Format("在线客户端：{0}    ↑ {1}/s    ↓ {2}/s",
                 online, FormatRate(sendRate), FormatRate(receiveRate));
         }
 
@@ -661,6 +687,8 @@ namespace NetInfoCheckerX
             _transports = new UdpGameServerTransport[0];
             TimeEndPeriod(1);
             lock (_sessionsLock) _sessions.Clear();
+            _log?.Close($"received={Interlocked.Read(ref _bytesReceived)} sent={Interlocked.Read(ref _bytesSent)}");
+            _log = null;
             btnStart.Text = "开服";
             comboServer.Enabled = true;
             txtPort.Enabled = true;
