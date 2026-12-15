@@ -102,6 +102,30 @@ namespace NetInfoCheckerX
             catch { return false; }
         }
 
+        internal static bool DeleteSectionAndWriteValue(
+            string sectionToDelete,
+            string sectionToWrite,
+            string key,
+            string value,
+            string filePath)
+        {
+            if (string.IsNullOrEmpty(sectionToDelete) || string.IsNullOrEmpty(sectionToWrite) || string.IsNullOrEmpty(key))
+                return false;
+
+            try
+            {
+                lock (SyncRoot)
+                {
+                    IniDocument document = IniDocument.Parse(ReadText(filePath, out _));
+                    document.DeleteSection(sectionToDelete);
+                    document.SetValue(sectionToWrite, key, SanitizeValue(value ?? string.Empty));
+                    SaveDocument(filePath, document);
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
         private static void SaveDocument(string filePath, IniDocument document)
         {
             string directory = Path.GetDirectoryName(filePath);
@@ -422,6 +446,156 @@ namespace NetInfoCheckerX
                 value = line.Substring(equalsIndex + 1).Trim();
                 return key.Length > 0;
             }
+        }
+    }
+}
+
+using System;
+using System.Net;
+using System.Net.Sockets;
+
+namespace NetInfoCheckerX
+{
+    public static class IanaReservedIP
+    {
+        private struct IPv4Range
+        {
+            public uint Network;
+            public int PrefixLength;
+            public string NameCN;
+            public string CIDR;
+        }
+
+        private static readonly IPv4Range[] IPv4SpecialRanges = new IPv4Range[]
+        {
+            new IPv4Range { Network = 0xFFFFFFFF, PrefixLength = 32, NameCN = "受限广播地址", CIDR = "255.255.255.255/32" },
+            new IPv4Range { Network = 0xC00002AA, PrefixLength = 32, NameCN = "NAT64/DNS64发现", CIDR = "192.0.0.170/32" },
+            new IPv4Range { Network = 0xC00002AB, PrefixLength = 32, NameCN = "NAT64/DNS64发现", CIDR = "192.0.0.171/32" },
+            new IPv4Range { Network = 0xC0000008, PrefixLength = 32, NameCN = "IPv4虚拟地址", CIDR = "192.0.0.8/32" },
+            new IPv4Range { Network = 0xC0000009, PrefixLength = 32, NameCN = "PCP任播", CIDR = "192.0.0.9/32" },
+            new IPv4Range { Network = 0xC000000A, PrefixLength = 32, NameCN = "TURN任播", CIDR = "192.0.0.10/32" },
+            new IPv4Range { Network = 0xC0000000, PrefixLength = 29, NameCN = "IPv4服务连续性前缀", CIDR = "192.0.0.0/29" },
+            new IPv4Range { Network = 0xC0000000, PrefixLength = 24, NameCN = "IETF协议分配", CIDR = "192.0.0.0/24" },
+            new IPv4Range { Network = 0xC0000200, PrefixLength = 24, NameCN = "文档/测试地址 (TEST-NET-1)", CIDR = "192.0.2.0/24" },
+            new IPv4Range { Network = 0xC01FC400, PrefixLength = 24, NameCN = "AS112任播", CIDR = "192.31.196.0/24" },
+            new IPv4Range { Network = 0xC034C100, PrefixLength = 24, NameCN = "AMT任播", CIDR = "192.52.193.0/24" },
+
+            new IPv4Range { Network = 0xC0A80000, PrefixLength = 16, NameCN = "内网地址", CIDR = "192.168.0.0/16" },
+            new IPv4Range { Network = 0xC0AF3000, PrefixLength = 24, NameCN = "AS112直接委托", CIDR = "192.175.48.0/24" },
+            new IPv4Range { Network = 0xC6120000, PrefixLength = 15, NameCN = "基准测试", CIDR = "198.18.0.0/15" },
+            new IPv4Range { Network = 0xC6336400, PrefixLength = 24, NameCN = "文档/测试地址 (TEST-NET-2)", CIDR = "198.51.100.0/24" },
+            new IPv4Range { Network = 0xCB007100, PrefixLength = 24, NameCN = "文档/测试地址 (TEST-NET-3)", CIDR = "203.0.113.0/24" },
+            new IPv4Range { Network = 0xAC100000, PrefixLength = 12, NameCN = "内网地址", CIDR = "172.16.0.0/12" },
+            new IPv4Range { Network = 0xA9FE0000, PrefixLength = 16, NameCN = "链路本地地址", CIDR = "169.254.0.0/16" },
+            new IPv4Range { Network = 0x7F000000, PrefixLength = 8, NameCN = "回环地址", CIDR = "127.0.0.0/8" },
+            new IPv4Range { Network = 0x64400000, PrefixLength = 10, NameCN = "运营商级NAT (CGNAT)", CIDR = "100.64.0.0/10" },
+            new IPv4Range { Network = 0x0A000000, PrefixLength = 8, NameCN = "内网地址", CIDR = "10.0.0.0/8" },
+            new IPv4Range { Network = 0xE0000000, PrefixLength = 4, NameCN = "多播/组播地址", CIDR = "224.0.0.0/4" },
+            new IPv4Range { Network = 0xF0000000, PrefixLength = 4, NameCN = "保留地址", CIDR = "240.0.0.0/4" },
+            new IPv4Range { Network = 0x00000000, PrefixLength = 8, NameCN = "本网络", CIDR = "0.0.0.0/8" },
+        };
+
+        public static string Check(string ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip)) return null;
+
+            if (!IPAddress.TryParse(ip, out IPAddress ipAddr)) return null;
+            return CheckAddress(ipAddr);
+        }
+
+        internal static string CheckAddress(IPAddress ipAddr)
+        {
+            if (ipAddr.AddressFamily == AddressFamily.InterNetwork)
+            {
+                uint ipUint = IpToUInt(ipAddr);
+                foreach (var range in IPv4SpecialRanges)
+                {
+                    if (IsInRange(ipUint, range.Network, range.PrefixLength))
+                    {
+                        return $"{range.NameCN} ({range.CIDR})";
+                    }
+                }
+            }
+            else if (ipAddr.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                return CheckIPv6(ipAddr);
+            }
+
+            return null;
+        }
+
+        internal static bool IsLocal(IPAddress address)
+        {
+            if (IPAddress.IsLoopback(address)) return true;
+            if (address.IsIPv6LinkLocal || address.IsIPv6SiteLocal) return true;
+
+            byte[] bytes = address.GetAddressBytes();
+            if (address.AddressFamily == AddressFamily.InterNetworkV6)
+                return (bytes[0] & 0xfe) == 0xfc;
+
+            return bytes[0] == 10 ||
+                (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+                (bytes[0] == 192 && bytes[1] == 168) ||
+                (bytes[0] == 169 && bytes[1] == 254);
+        }
+
+        private static string CheckIPv6(IPAddress ipAddr)
+        {
+            byte[] bytes = ipAddr.GetAddressBytes();
+
+            if (IPAddress.IsLoopback(ipAddr))
+                return "本机回环 (::1/128)";
+
+            bool allZero = true;
+            for (int i = 0; i < 16; i++) { if (bytes[i] != 0) { allZero = false; break; } }
+            if (allZero) return "未指定地址 (::/128)";
+
+            if (ipAddr.IsIPv6LinkLocal)
+                return "链路本地地址 (fe80::/10)";
+
+            if ((bytes[0] & 0xfe) == 0xfc)
+                return "唯一本地地址 (fc00::/7)";
+
+            if (ipAddr.IsIPv6Multicast)
+                return "组播地址 (ff00::/8)";
+
+            if (bytes[0] == 0x20 && bytes[1] == 0x02)
+                return "6to4隧道地址 (2002::/16)";
+
+            if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00)
+                return "Teredo隧道地址 (2001::/32)";
+
+            if (bytes[0] == 0x64 && bytes[1] == 0xff && bytes[2] == 0x9b && bytes[3] == 0x00)
+                return "NAT64前缀 (64:ff9b::/96)";
+
+            if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8)
+                return "文档/测试地址 (2001:db8::/32)";
+
+            if (bytes[0] == 0x01 && bytes[1] == 0x00)
+                return "丢弃地址 (100::/64)";
+
+            if (bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0x00 && bytes[3] == 0x00
+                && bytes[4] == 0x00 && bytes[5] == 0x00 && bytes[6] == 0x00 && bytes[7] == 0x00
+                && bytes[8] == 0x00 && bytes[9] == 0x00 && bytes[10] == 0x00 && bytes[11] == 0xff
+                && bytes[12] == 0xff)
+                return "IPv4映射地址 (::ffff:0:0/96)";
+
+            return null;
+        }
+
+        private static uint IpToUInt(IPAddress ip)
+        {
+            byte[] b = ip.GetAddressBytes();
+            if (BitConverter.IsLittleEndian) Array.Reverse(b);
+            return BitConverter.ToUInt32(b, 0);
+        }
+
+        private static bool IsInRange(uint ip, uint network, int prefixLength)
+        {
+            if (prefixLength == 0) return true;
+            if (prefixLength == 32) return ip == network;
+            uint mask = 0xFFFFFFFFu << (32 - prefixLength);
+            return (ip & mask) == (network & mask);
         }
     }
 }
