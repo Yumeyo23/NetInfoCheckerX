@@ -117,6 +117,7 @@ namespace NetInfoCheckerX
         public ConnectionTest()
         {
             InitializeComponent();
+            GuideWindows.Bind(this, lnkGuide);
             numThread.Value = Math.Min((int)numThread.Maximum,
                 Math.Max((int)numThread.Minimum, Environment.ProcessorCount * 2));
             holdTimeBoldFont = lblTime2.Font;
