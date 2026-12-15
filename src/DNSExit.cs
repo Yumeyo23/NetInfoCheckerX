@@ -62,6 +62,7 @@ namespace NetInfoCheckerX
         public DNSExit()
         {
             InitializeComponent();
+            GuideWindows.Bind(this, lnkGuide, applyTheme: false);
             MinimumSize = Size;
             comboNIC.DropDownStyle = ComboBoxStyle.DropDown;
             dataGridView1.AllowUserToAddRows = false;
@@ -172,10 +173,13 @@ namespace NetInfoCheckerX
             comboNIC.ForeColor = foreground;
             comboNIC.FlatStyle = isLight ? FlatStyle.Standard : FlatStyle.Flat;
 
-            lnkProxy.BackColor = Color.Transparent;
-            lnkProxy.LinkColor = accent;
-            lnkProxy.ActiveLinkColor = foreground;
-            lnkProxy.VisitedLinkColor = accent;
+            foreach (LinkLabel link in new[] { lnkProxy, lnkGuide })
+            {
+                link.BackColor = Color.Transparent;
+                link.LinkColor = accent;
+                link.ActiveLinkColor = foreground;
+                link.VisitedLinkColor = accent;
+            }
             ApplyButtonTheme(btnStart);
             ApplyButtonTheme(btnSetWinDNS);
 
