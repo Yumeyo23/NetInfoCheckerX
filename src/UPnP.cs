@@ -941,7 +941,7 @@ namespace NetInfoCheckerX
         {
             dataGridView1.Rows.Clear();
             int number = 0;
-            foreach (var mapping in mappings.OrderBy(x => x.PrivateIP.ToString()).ThenBy(x => x.PrivatePort))
+            foreach (var mapping in mappings)
                 AddMappingRow(mapping, ++number);
             if (number == 0)
                 dataGridView1.Rows.Add(null, "当前没有任何映射规则", null, null, "喵", null, "");
@@ -1005,9 +1005,10 @@ namespace NetInfoCheckerX
                         onMapping(new Mapping((Protocol)protocol.GetValue(reply), address, (int)privatePort.GetValue(reply),
                             (int)publicPort.GetValue(reply), (int)lifetime.GetValue(reply), (string)description.GetValue(reply)));
                 }
-                catch (MappingException ex) when (ex.ErrorCode == 713 || ex.ErrorCode == 714 || ex.ErrorCode == 402)
+                catch (MappingException ex) when (ex.ErrorCode == 713 || ex.ErrorCode == 714 || ex.ErrorCode == 402 ||
+                    (ex.ErrorCode == 501 && string.Equals(ex.ErrorText?.Trim(), "Invalid NewPortMappingIndex", StringComparison.OrdinalIgnoreCase)))
                 {
-                    // 402 是 Open.NAT 对部分路由器的兼容终止码。
+                    // 部分路由器在索引越界时返回 402 或这条 501，而非标准的 713。
                     break;
                 }
             }
