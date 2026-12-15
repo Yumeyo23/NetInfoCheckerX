@@ -40,29 +40,8 @@ namespace NetInfoCheckerX
         // 新增：当前窗口的唯一标识符，防止多开窗口时串扰
         private ushort _instanceIdentifier;
         private int _udpProbeSequence = Environment.TickCount & 0xFFFF;
-        private ConcurrentDictionary<string, string> _geoCache = new ConcurrentDictionary<string, string>();
+        private readonly ExpiringGeoCache<string> _geoCache = new ExpiringGeoCache<string>();
         private GeoProvider _activeGeoProvider;
-        // 在线归属地会话缓存：按“API + IP”隔离，在整个进程生命周期内共享。
-        // 文件只是本次启动的落盘镜像；实际读取优先走内存，程序退出时删除。
-        private static readonly ConcurrentDictionary<string, string> TraceGeoSessionCache =
-            new ConcurrentDictionary<string, string>();
-        private static readonly object TraceGeoSessionGateLock = new object();
-        private static readonly Dictionary<string, TraceGeoSessionGate> TraceGeoSessionGates =
-            new Dictionary<string, TraceGeoSessionGate>(StringComparer.Ordinal);
-
-        private sealed class TraceGeoSessionGate
-        {
-            internal readonly SemaphoreSlim Semaphore = new SemaphoreSlim(1, 1);
-            internal readonly string Key;
-            internal int References;
-
-            internal TraceGeoSessionGate(string key) { Key = key; }
-        }
-        private static readonly object TraceGeoSessionFileSync = new object();
-        private static readonly Encoding TraceGeoSessionFileEncoding = new UTF8Encoding(false);
-        private static int _traceGeoSessionCacheInitialized;
-        private static int _traceGeoSessionCleanupStarted;
-        private const string TraceGeoSessionCacheFileName = "NICX_Trace_GeoSessionCache.tmp";
         // 在线增强最多同时 3 个请求，并在整个进程内平滑限制为每秒最多启动 5 个。
         // 请求超时完全由各 Provider 使用的 HttpHelper 负责。
         private const int GeoMaxStartsPerSecond = 5;
@@ -196,7 +175,6 @@ namespace NetInfoCheckerX
         {
             InitializeComponent();
             EnsureWinDivertLifecycleHooks();
-            EnsureTraceGeoSessionCache();
             this.MinimumSize = this.Size;
             // 初始化一个随机的标识符 (使用时间戳和随机数混合)
             _instanceIdentifier = (ushort)(DateTime.Now.Ticks % 60000 + new Random().Next(100, 5000));
@@ -232,131 +210,17 @@ namespace NetInfoCheckerX
             }
         }
 
-        private static string TraceGeoSessionCachePath =>
-            Path.Combine(Application.StartupPath, TraceGeoSessionCacheFileName);
+        private static bool TryGetTraceGeoSessionCache(GeoProvider provider, string ip, out string result)
+            => TryGetTraceGeoSessionCache(provider, ip, out result, out _);
 
-        private static void EnsureTraceGeoSessionCache()
-        {
-            if (Interlocked.Exchange(ref _traceGeoSessionCacheInitialized, 1) != 0)
-                return;
-
-            // 正常退出会删除文件；若上一次被强制终止，则在本次首次打开
-            // Trace 时清理残留，确保不会跨软件启动复用。
-            try
-            {
-                if (File.Exists(TraceGeoSessionCachePath))
-                    File.Delete(TraceGeoSessionCachePath);
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("[GEO-SessionCache] 清理旧缓存失败: " + ex.Message);
-            }
-
-            Application.ApplicationExit += (sender, args) =>
-                CleanupTraceGeoSessionCache();
-            AppDomain.CurrentDomain.ProcessExit += (sender, args) =>
-                CleanupTraceGeoSessionCache();
-        }
-
-        private static void CleanupTraceGeoSessionCache()
-        {
-            if (Interlocked.Exchange(ref _traceGeoSessionCleanupStarted, 1) != 0)
-                return;
-
-            TraceGeoSessionCache.Clear();
-            lock (TraceGeoSessionFileSync)
-            {
-                try
-                {
-                    if (File.Exists(TraceGeoSessionCachePath))
-                        File.Delete(TraceGeoSessionCachePath);
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine("[GEO-SessionCache] 退出时删除缓存失败: " + ex.Message);
-                }
-            }
-        }
-
-        private static string BuildTraceGeoSessionKey(GeoProvider provider, string ip)
-        {
-            string normalizedIp = IPAddress.TryParse(ip, out IPAddress parsed)
-                ? parsed.ToString()
-                : (ip ?? string.Empty).Trim();
-            return provider.ConfigurationIdentity.ToString("N") +
-                "\u001f" + normalizedIp;
-        }
-
-        private static bool TryGetTraceGeoSessionCache(GeoProvider provider, string ip,
-            out string result)
+        private static bool TryGetTraceGeoSessionCache(GeoProvider provider, string ip, out string result, out long expiresAt)
         {
             result = null;
-            if (provider == null || string.IsNullOrWhiteSpace(ip)) return false;
-            return TraceGeoSessionCache.TryGetValue(
-                BuildTraceGeoSessionKey(provider, ip), out result) &&
-                !string.IsNullOrWhiteSpace(result);
-        }
-
-        private static TraceGeoSessionGate GetTraceGeoSessionGate(GeoProvider provider, string ip)
-        {
-            string key = BuildTraceGeoSessionKey(provider, ip);
-            lock (TraceGeoSessionGateLock)
-            {
-                if (!TraceGeoSessionGates.TryGetValue(key, out TraceGeoSessionGate gate))
-                    TraceGeoSessionGates.Add(key, gate = new TraceGeoSessionGate(key));
-                gate.References++;
-                return gate;
-            }
-        }
-
-        private static void ReleaseTraceGeoSessionGate(TraceGeoSessionGate gate, bool entered)
-        {
-            if (entered) gate.Semaphore.Release();
-            lock (TraceGeoSessionGateLock)
-            {
-                // 持有者和排队者都计入引用，避免同一个键出现两把锁。
-                if (--gate.References != 0) return;
-                TraceGeoSessionGates.Remove(gate.Key);
-                gate.Semaphore.Dispose();
-            }
-        }
-
-        private static void CacheTraceGeoSessionResult(GeoProvider provider, string ip,
-            string result)
-        {
+            expiresAt = 0;
             if (provider == null || string.IsNullOrWhiteSpace(ip) ||
-                string.IsNullOrWhiteSpace(result) ||
-                Volatile.Read(ref _traceGeoSessionCleanupStarted) != 0) return;
-
-            EnsureTraceGeoSessionCache();
-            string key = BuildTraceGeoSessionKey(provider, ip);
-            if (!TraceGeoSessionCache.TryAdd(key, result)) return;
-
-            // 一行一条：API ID/Name、IP 保持可读，结果使用 Base64，避免
-            // 地名中的换行或制表符破坏记录格式。文件不包含 API Token。
-            string normalizedIp = IPAddress.TryParse(ip, out IPAddress parsed)
-                ? parsed.ToString()
-                : ip.Trim();
-            string encodedResult = Convert.ToBase64String(
-                TraceGeoSessionFileEncoding.GetBytes(result));
-            string line = provider.ID + "/" + (provider.Name ?? string.Empty) +
-                "\t" + normalizedIp + "\t" + encodedResult + Environment.NewLine;
-
-            lock (TraceGeoSessionFileSync)
-            {
-                if (Volatile.Read(ref _traceGeoSessionCleanupStarted) != 0)
-                    return;
-                try
-                {
-                    File.AppendAllText(TraceGeoSessionCachePath, line,
-                        TraceGeoSessionFileEncoding);
-                }
-                catch (Exception ex)
-                {
-                    // 程序目录不可写时仍保留内存缓存，不影响 Trace。
-                    Debug.WriteLine("[GEO-SessionCache] 写入缓存失败: " + ex.Message);
-                }
-            }
+                !GeoLookupCache.TryGet(provider, ip, out GeoResult geo, out expiresAt)) return false;
+            result = FormatOnlineGeoResult(geo);
+            return !string.IsNullOrWhiteSpace(result);
         }
 
         private static bool HasExternalWinDivertHandles()
@@ -1279,7 +1143,7 @@ namespace NetInfoCheckerX
                                     if (!stat.IpGeoCache.TryGetValue(ipText, out string geo))
                                     {
                                         geo = GetLocalGeoInfo(ipText);
-                                        stat.IpGeoCache[ipText] = geo;
+                                        stat.IpGeoCache.Set(ipText, geo);
                                     }
                                     stat.GeoInfo = geo;
                                     if (string.IsNullOrEmpty(IanaReservedIP.Check(ipText)))
@@ -1332,9 +1196,7 @@ namespace NetInfoCheckerX
 
             try
             {
-                // Trace 的默认本地库与主界面/手动查询共用同一入口：
-                // 有效 DLC 存在时优先使用 DLC，否则由该方法回退至
-                // IP2Region + GeoCN。这里不受全局隐私模式影响。
+                // 与主界面和手动查询共用本地数据库设置。
                 GeoResult localResult = Api2.GetLocalDBGeo(ip, CancellationToken.None);
 
                 string formatted = FormatOnlineGeoResult(localResult);
@@ -1398,15 +1260,15 @@ namespace NetInfoCheckerX
         private string GetOnlineGeoOrLocalFallback(string ip, GeoResult geoResult,
             out bool usedOnlineResult)
         {
-            string online = FormatOnlineGeoResult(geoResult);
+            string online = GeoLookupCache.IsSuccessful(geoResult) ? FormatOnlineGeoResult(geoResult) : null;
             usedOnlineResult = !string.IsNullOrWhiteSpace(online);
             return usedOnlineResult ? online : GetLocalGeoInfo(ip);
         }
 
-        private string CacheLocalGeoFallback(string ip)
+        private string CacheLocalGeoFallback(string ip, int generation)
         {
             string fallback = GetLocalGeoInfo(ip);
-            if (!string.IsNullOrWhiteSpace(fallback)) _geoCache[ip] = fallback;
+            if (!string.IsNullOrWhiteSpace(fallback)) _geoCache.Set(ip, fallback, generation: generation);
             return fallback;
         }
 
@@ -1448,7 +1310,9 @@ namespace NetInfoCheckerX
                 if (TryGetTraceGeoSessionCache(provider, ip, out string cached))
                     return cached;
 
-                TraceGeoSessionGate sessionGate = GetTraceGeoSessionGate(provider, ip);
+                int generation = GeoLookupCache.Generation;
+
+                GeoLookupCache.Gate sessionGate = GeoLookupCache.AcquireGate(provider, ip);
                 bool entered = false;
                 try
                 {
@@ -1459,10 +1323,10 @@ namespace NetInfoCheckerX
 
                     await WaitForGeoRequestSlotAsync(token);
                     GeoResult result = await provider.GetGeoTaskIgnoringPrivacy(ip, token);
-                    string online = FormatOnlineGeoResult(result);
+                    string online = GeoLookupCache.IsSuccessful(result) ? FormatOnlineGeoResult(result) : null;
                     if (!string.IsNullOrWhiteSpace(online))
                     {
-                        CacheTraceGeoSessionResult(provider, ip, online);
+                        GeoLookupCache.Store(provider, ip, result, generation);
                         return online;
                     }
                 }
@@ -1476,7 +1340,7 @@ namespace NetInfoCheckerX
                 }
                 finally
                 {
-                    ReleaseTraceGeoSessionGate(sessionGate, entered);
+                    GeoLookupCache.ReleaseGate(sessionGate, entered);
                 }
             }
             return local;
@@ -1492,9 +1356,9 @@ namespace NetInfoCheckerX
                 if (CanUseOnlineGeoEnhancement())
                 {
                     GeoProvider provider = _activeGeoProvider;
-                    if (TryGetTraceGeoSessionCache(provider, ip, out string sessionCached))
+                    if (TryGetTraceGeoSessionCache(provider, ip, out string sessionCached, out long expiresAt))
                     {
-                        _geoCache[ip] = sessionCached;
+                        _geoCache.Set(ip, sessionCached, expiresAt);
                         Debug.WriteLine($"[GEO-Trace] 命中会话缓存 api={provider.ID} ip={ip}");
                         return sessionCached;
                     }
@@ -1506,11 +1370,11 @@ namespace NetInfoCheckerX
 
         private bool EnrichGeoCacheAsync(string ip, CancellationToken token)
         {
-            if (!CanUseOnlineGeoEnhancement() || _geoCache.ContainsKey(ip)) return false;
+            if (!CanUseOnlineGeoEnhancement() || _geoCache.TryGetValue(ip, out _)) return false;
             GeoProvider provider = _activeGeoProvider;
-            if (TryGetTraceGeoSessionCache(provider, ip, out string sessionCached))
+            if (TryGetTraceGeoSessionCache(provider, ip, out string sessionCached, out long expiresAt))
             {
-                _geoCache[ip] = sessionCached;
+                _geoCache.Set(ip, sessionCached, expiresAt);
                 Debug.WriteLine($"[GEO-Trace] 命中会话缓存 api={provider.ID} ip={ip}");
                 return false;
             }
@@ -1521,19 +1385,20 @@ namespace NetInfoCheckerX
             {
                 bool semaphoreEntered = false;
                 bool sessionGateEntered = false;
-                TraceGeoSessionGate sessionGate = GetTraceGeoSessionGate(provider, ip);
+                int generation = GeoLookupCache.Generation;
+                GeoLookupCache.Gate sessionGate = GeoLookupCache.AcquireGate(provider, ip);
                 Stopwatch sw = Stopwatch.StartNew();
                 try
                 {
                     await _geoEnrichSemaphore.WaitAsync(token);
                     semaphoreEntered = true;
                     if (!CanUseOnlineGeoEnhancement()) return;
-                    if (_geoCache.ContainsKey(ip)) { Debug.WriteLine($"[GEO-Trace] 跳过(已缓存) ip={ip}"); return; }
+                    if (_geoCache.TryGetValue(ip, out _)) { Debug.WriteLine($"[GEO-Trace] 跳过(已缓存) ip={ip}"); return; }
                     await sessionGate.Semaphore.WaitAsync(token);
                     sessionGateEntered = true;
-                    if (TryGetTraceGeoSessionCache(provider, ip, out sessionCached))
+                    if (TryGetTraceGeoSessionCache(provider, ip, out sessionCached, out expiresAt))
                     {
-                        _geoCache[ip] = sessionCached;
+                        _geoCache.Set(ip, sessionCached, expiresAt);
                         Debug.WriteLine($"[GEO-Trace] 等待后命中会话缓存 api={provider.ID} ip={ip}");
                         return;
                     }
@@ -1542,10 +1407,11 @@ namespace NetInfoCheckerX
                     sw.Stop();
                     string enriched = GetOnlineGeoOrLocalFallback(ip, geoResult,
                         out bool usedOnlineResult);
-                    if (!string.IsNullOrWhiteSpace(enriched)) _geoCache[ip] = enriched;
+                    expiresAt = ExpiringGeoCache<string>.NewExpiry;
+                    if (!string.IsNullOrWhiteSpace(enriched)) _geoCache.Set(ip, enriched, expiresAt, generation);
                     if (usedOnlineResult)
                     {
-                        CacheTraceGeoSessionResult(provider, ip, enriched);
+                        GeoLookupCache.Store(provider, ip, geoResult, generation, expiresAt);
                         Debug.WriteLine($"[GEO-Trace] 完成 ip={ip} => {enriched} 耗时={sw.Elapsed.TotalSeconds:F1}s");
                     }
                     else
@@ -1554,7 +1420,7 @@ namespace NetInfoCheckerX
                 catch (OperationCanceledException) when (!token.IsCancellationRequested)
                 {
                     sw.Stop();
-                    string fallback = CacheLocalGeoFallback(ip);
+                    string fallback = CacheLocalGeoFallback(ip, generation);
                     Debug.WriteLine($"[GEO-Trace] 在线查询超时，使用本地库 ip={ip} => {fallback}");
                 }
                 catch (OperationCanceledException)
@@ -1566,12 +1432,12 @@ namespace NetInfoCheckerX
                     sw.Stop();
                     string fallback = token.IsCancellationRequested
                         ? null
-                        : CacheLocalGeoFallback(ip);
+                        : CacheLocalGeoFallback(ip, generation);
                     Debug.WriteLine($"[GEO-Trace] 在线查询异常，使用本地库 ip={ip} => {fallback}: {ex.Message}");
                 }
                 finally
                 {
-                    ReleaseTraceGeoSessionGate(sessionGate, sessionGateEntered);
+                    GeoLookupCache.ReleaseGate(sessionGate, sessionGateEntered);
                     if (semaphoreEntered) _geoEnrichSemaphore.Release();
                     _enrichPending.TryRemove(ip, out _);
                     if (!IsDisposed && IsHandleCreated &&
@@ -1656,15 +1522,14 @@ namespace NetInfoCheckerX
         }
 
         private static void ApplyEnrichedGeoToAllStats(string ip, string enriched,
-            ConcurrentDictionary<int, MtrHopStats> stats)
+            ConcurrentDictionary<int, MtrHopStats> stats, long? expiresAt = null)
         {
             foreach (var kvp in stats)
             {
                 if (kvp.Value.ReplyAddress?.ToString() == ip)
                 {
                     kvp.Value.GeoInfo = enriched;
-                    if (kvp.Value.IpGeoCache.ContainsKey(ip))
-                        kvp.Value.IpGeoCache[ip] = enriched;
+                    kvp.Value.IpGeoCache.Set(ip, enriched, expiresAt);
                 }
             }
         }
@@ -1673,16 +1538,16 @@ namespace NetInfoCheckerX
             ConcurrentDictionary<int, MtrHopStats> stats, CancellationToken token)
         {
             if (!CanUseOnlineGeoEnhancement()) return;
-            if (_geoCache.TryGetValue(ip, out string cached))
+            if (_geoCache.TryGetValue(ip, out string cached, out long expiresAt))
             {
-                ApplyEnrichedGeoToAllStats(ip, cached, stats);
+                ApplyEnrichedGeoToAllStats(ip, cached, stats, expiresAt);
                 return;
             }
             GeoProvider provider = _activeGeoProvider;
-            if (TryGetTraceGeoSessionCache(provider, ip, out cached))
+            if (TryGetTraceGeoSessionCache(provider, ip, out cached, out expiresAt))
             {
-                _geoCache[ip] = cached;
-                ApplyEnrichedGeoToAllStats(ip, cached, stats);
+                _geoCache.Set(ip, cached, expiresAt);
+                ApplyEnrichedGeoToAllStats(ip, cached, stats, expiresAt);
                 Debug.WriteLine($"[GEO-MTR] 命中会话缓存 api={provider.ID} ttl={ttl} ip={ip}");
                 return;
             }
@@ -1691,25 +1556,26 @@ namespace NetInfoCheckerX
             Debug.WriteLine($"[GEO-MTR] 发起查询 ttl={ttl} ip={ip}");
             bool semaphoreEntered = false;
             bool sessionGateEntered = false;
-            TraceGeoSessionGate sessionGate = GetTraceGeoSessionGate(provider, ip);
+            int generation = GeoLookupCache.Generation;
+            GeoLookupCache.Gate sessionGate = GeoLookupCache.AcquireGate(provider, ip);
             Stopwatch sw = Stopwatch.StartNew();
             try
             {
                 await _geoEnrichSemaphore.WaitAsync(token);
                 semaphoreEntered = true;
                 if (!CanUseOnlineGeoEnhancement()) return;
-                if (_geoCache.TryGetValue(ip, out cached))
+                if (_geoCache.TryGetValue(ip, out cached, out expiresAt))
                 {
-                    ApplyEnrichedGeoToAllStats(ip, cached, stats);
+                    ApplyEnrichedGeoToAllStats(ip, cached, stats, expiresAt);
                     Debug.WriteLine($"[GEO-MTR] 跳过(已缓存) ttl={ttl} ip={ip}");
                     return;
                 }
                 await sessionGate.Semaphore.WaitAsync(token);
                 sessionGateEntered = true;
-                if (TryGetTraceGeoSessionCache(provider, ip, out cached))
+                if (TryGetTraceGeoSessionCache(provider, ip, out cached, out expiresAt))
                 {
-                    _geoCache[ip] = cached;
-                    ApplyEnrichedGeoToAllStats(ip, cached, stats);
+                    _geoCache.Set(ip, cached, expiresAt);
+                    ApplyEnrichedGeoToAllStats(ip, cached, stats, expiresAt);
                     Debug.WriteLine($"[GEO-MTR] 等待后命中会话缓存 api={provider.ID} ttl={ttl} ip={ip}");
                     return;
                 }
@@ -1718,14 +1584,15 @@ namespace NetInfoCheckerX
                 sw.Stop();
                 string enriched = GetOnlineGeoOrLocalFallback(ip, geoResult,
                     out bool usedOnlineResult);
+                expiresAt = ExpiringGeoCache<string>.NewExpiry;
                 if (!string.IsNullOrWhiteSpace(enriched))
                 {
-                    _geoCache[ip] = enriched;
-                    ApplyEnrichedGeoToAllStats(ip, enriched, stats);
+                    _geoCache.Set(ip, enriched, expiresAt, generation);
+                    if (generation == GeoLookupCache.Generation) ApplyEnrichedGeoToAllStats(ip, enriched, stats, expiresAt);
                 }
                 if (usedOnlineResult)
                 {
-                    CacheTraceGeoSessionResult(provider, ip, enriched);
+                    GeoLookupCache.Store(provider, ip, geoResult, generation, expiresAt);
                     Debug.WriteLine($"[GEO-MTR] 完成 ttl={ttl} ip={ip} => {enriched} 耗时={sw.Elapsed.TotalSeconds:F1}s");
                 }
                 else
@@ -1734,9 +1601,9 @@ namespace NetInfoCheckerX
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {
                 sw.Stop();
-                string fallback = CacheLocalGeoFallback(ip);
+                string fallback = CacheLocalGeoFallback(ip, generation);
                 if (!string.IsNullOrWhiteSpace(fallback))
-                    ApplyEnrichedGeoToAllStats(ip, fallback, stats);
+                    if (generation == GeoLookupCache.Generation) ApplyEnrichedGeoToAllStats(ip, fallback, stats);
                 Debug.WriteLine($"[GEO-MTR] 在线查询超时，使用本地库 ttl={ttl} ip={ip} => {fallback}");
             }
             catch (OperationCanceledException)
@@ -1748,14 +1615,14 @@ namespace NetInfoCheckerX
                 sw.Stop();
                 string fallback = token.IsCancellationRequested
                     ? null
-                    : CacheLocalGeoFallback(ip);
+                    : CacheLocalGeoFallback(ip, generation);
                 if (!string.IsNullOrWhiteSpace(fallback))
-                    ApplyEnrichedGeoToAllStats(ip, fallback, stats);
+                    if (generation == GeoLookupCache.Generation) ApplyEnrichedGeoToAllStats(ip, fallback, stats);
                 Debug.WriteLine($"[GEO-MTR] 在线查询异常，使用本地库 ttl={ttl} ip={ip} => {fallback}: {ex.Message}");
             }
             finally
             {
-                ReleaseTraceGeoSessionGate(sessionGate, sessionGateEntered);
+                GeoLookupCache.ReleaseGate(sessionGate, sessionGateEntered);
                 if (semaphoreEntered) _geoEnrichSemaphore.Release();
                 _enrichPending.TryRemove(ip, out _);
             }
@@ -3641,9 +3508,9 @@ namespace NetInfoCheckerX
                                     if (!stat.FirstSeenRound.ContainsKey(ipStr))
                                         stat.FirstSeenRound[ipStr] = round;
                                     if (hop.GeoInfo != null)
-                                        stat.IpGeoCache[ipStr] = hop.GeoInfo;
+                                        stat.IpGeoCache.Set(ipStr, hop.GeoInfo);
                                 }
-                                stat.GeoInfo = stat.IpGeoCache.ContainsKey(ipStr) ? stat.IpGeoCache[ipStr] : hop.GeoInfo;
+                                stat.GeoInfo = stat.IpGeoCache.TryGetValue(ipStr, out string storedGeo) ? storedGeo : hop.GeoInfo;
                                 for (int i = 0; i < 4; i++)
                                     if (hop.RTTs[i] >= 0) { stat.Received++; stat.RTTs.Add(hop.RTTs[i]); }
                                 if (geoChecked && string.IsNullOrEmpty(IanaReservedIP.Check(ipStr)))
@@ -3774,7 +3641,7 @@ namespace NetInfoCheckerX
                                         if (!stat.IpGeoCache.TryGetValue(ipText, out string geo))
                                         {
                                             geo = GetLocalGeoInfo(ipText);
-                                            stat.IpGeoCache[ipText] = geo;
+                                            stat.IpGeoCache.Set(ipText, geo);
                                         }
                                         stat.GeoInfo = geo;
                                         if (string.IsNullOrEmpty(IanaReservedIP.Check(ipText)))
@@ -3880,7 +3747,7 @@ namespace NetInfoCheckerX
             public IPAddress ReplyAddress;
             public string GeoInfo;
             public List<IPAddress> AllIPs = new List<IPAddress>();
-            public Dictionary<string, string> IpGeoCache = new Dictionary<string, string>();
+            public readonly ExpiringGeoCache<string> IpGeoCache = new ExpiringGeoCache<string>();
             public Dictionary<string, int> FirstSeenRound = new Dictionary<string, int>();
             public Dictionary<string, int> IpAppearCount = new Dictionary<string, int>();
             public int Sent;
