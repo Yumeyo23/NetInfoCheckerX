@@ -85,6 +85,7 @@ namespace NetInfoCheckerX
         public NATTest()
         {
             InitializeComponent();
+            GuideWindows.Bind(this, lnkGuide, applyTheme: false);
         }
         /// <summary>
         /// 通过 UDP connect 探测系统为指定目标选择的路由出口 IP。
@@ -138,7 +139,7 @@ namespace NetInfoCheckerX
             Control[] contrastControls = {
         lbl5780Binding, lbl5780Mapping, lbl5780Filtering, lbl5780LocalEnd,
         lbl5780PublicEnd, lbl3489Type, lbl3489LocalEnd, lbl3489PublicEnd,
-        checkPortRandom, checkPortMode, checkPortRange, checkSelectIP, radioTCP, radioUDP, radioTLS, lblTimeout
+        checkPortRandom, checkPortMode, checkPortRange, checkSelectIP, checkAllowLan, radioTCP, radioUDP, radioTLS, lblTimeout
     };
             foreach (var c in contrastControls)
             {
@@ -188,7 +189,11 @@ namespace NetInfoCheckerX
                 }
             }
 
-            Control[] buttons = { btnCheck5780, btnCheck3489, btnRFCCompare, btnMiaoDong, btnReset, btnSettings };
+            GuideWindows.ApplyLinkTheme(btnRFCCompare, contrastColor);
+            GuideWindows.ApplyLinkTheme(btnMiaoDong, contrastColor);
+            GuideWindows.ApplyLinkTheme(lnkGuide, contrastColor);
+
+            Control[] buttons = { btnCheck5780, btnCheck3489, btnReset, btnSettings };
             foreach (var b in buttons)
             {
                 if (b != null && b is Button btn)
@@ -1128,6 +1133,7 @@ namespace NetInfoCheckerX
             checkPortRandom.Enabled = !running;
             checkPortRange.Enabled = !running;
             checkSelectIP.Enabled = !running;
+            checkAllowLan.Enabled = !running && _cts5780 == null && _cts3489 == null;
             txtTimeout.Enabled = !running;
             btnCheck5780.Enabled = !running;
             btnCheck3489.Enabled = !running;
@@ -1268,6 +1274,7 @@ namespace NetInfoCheckerX
                 ? CancellationTokenSource.CreateLinkedTokenSource(externalCancellationToken)
                 : new CancellationTokenSource();
             _cts5780 = testCancellation;
+            checkAllowLan.Enabled = false;
             var cancellationToken = testCancellation.Token;
             string runError = null;
 
@@ -1449,6 +1456,7 @@ namespace NetInfoCheckerX
 
                 if (ReferenceEquals(_cts5780, testCancellation))
                     _cts5780 = null;
+                checkAllowLan.Enabled = !_isBatchTesting && _cts5780 == null && _cts3489 == null;
                 testCancellation.Dispose();
             }
 
@@ -2160,6 +2168,7 @@ namespace NetInfoCheckerX
                 ? CancellationTokenSource.CreateLinkedTokenSource(externalCancellationToken)
                 : new CancellationTokenSource();
             _cts3489 = testCancellation;
+            checkAllowLan.Enabled = false;
             var cancellationToken = testCancellation.Token;
             string runError = null;
             int timeoutMs = GetTimeoutMs();
@@ -2545,6 +2554,7 @@ namespace NetInfoCheckerX
 
                 if (ReferenceEquals(_cts3489, testCancellation))
                     _cts3489 = null;
+                checkAllowLan.Enabled = !_isBatchTesting && _cts5780 == null && _cts3489 == null;
                 testCancellation.Dispose();
             }
 
@@ -2571,6 +2581,7 @@ namespace NetInfoCheckerX
             bool randomPort = checkPortMode.Checked;
             bool recommendedRange = checkPortRange.Checked;
             bool automaticUdpServer = checkSelectIP.Checked;
+            bool allowLan = checkAllowLan.Checked;
             bool settingsExpanded = txt5780Debug.Visible;
             Point currentLocation = Location;
             Size currentSize = Size;
@@ -2603,6 +2614,7 @@ namespace NetInfoCheckerX
                 newForm.checkPortMode.Checked = randomPort;
                 newForm.checkPortRange.Checked = recommendedRange;
                 newForm.checkSelectIP.Checked = automaticUdpServer;
+                newForm.checkAllowLan.Checked = allowLan;
                 newForm.radioUDP.Checked = useUdp;
                 newForm.radioTCP.Checked = useTcp;
                 newForm.radioTLS.Checked = useTls;
@@ -2686,6 +2698,7 @@ namespace NetInfoCheckerX
                 // 显示调试框
                 txt5780Debug.Visible = true;
                 txt3489Debug.Visible = true;
+                checkAllowLan.Visible = true;
             }
             else
             {
@@ -2697,6 +2710,7 @@ namespace NetInfoCheckerX
                 // 隐藏调试框
                 txt5780Debug.Visible = false;
                 txt3489Debug.Visible = false;
+                checkAllowLan.Visible = false;
             }
             CloudControl.ApplyDevTitle(this);
         }
@@ -2740,7 +2754,7 @@ namespace NetInfoCheckerX
             e.Handled = true; // 阻止所有键盘输入
         }
 
-        private void btnRFCCompare_Click(object sender, EventArgs e)
+        private void btnRFCCompare_LinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
         {
             ShowNatReferenceImage("NAT 类型定义对比", "Nat.Stun.Compare.gif");
         }
@@ -2764,7 +2778,8 @@ namespace NetInfoCheckerX
                 { "checkPortRandom", checkPortRandom.Checked ? "true" : "false" },
                 { "checkPortMode", checkPortMode.Checked ? "true" : "false" },
                 { "checkPortRange", checkPortRange.Checked ? "true" : "false" },
-                { "checkSelectIP", checkSelectIP.Checked ? "true" : "false" }
+                { "checkSelectIP", checkSelectIP.Checked ? "true" : "false" },
+                { "checkAllowLan", checkAllowLan.Checked ? "true" : "false" }
             };
             string serverText = comboServer.Text;
             if (!string.IsNullOrEmpty(serverText))
@@ -2788,6 +2803,7 @@ namespace NetInfoCheckerX
             checkPortMode.Checked = ReadIni("checkPortMode").ToLower() == "true";
             checkPortRange.Checked = ReadIni("checkPortRange").ToLower() == "true";
             checkSelectIP.Checked = ReadIni("checkSelectIP").ToLower() == "true";
+            checkAllowLan.Checked = bool.TryParse(read("NATTest", "checkAllowLan", "false"), out bool allowLan) && allowLan;
 
             // 触发一下 CheckedChanged 事件，确保按钮上的文字也被更新
             checkPortRandom_CheckedChanged(null, null);
@@ -2823,6 +2839,7 @@ namespace NetInfoCheckerX
         {
             reason = null;
             if (ip == null) { reason = "地址为空"; return true; }
+            if (checkAllowLan.Checked && IanaReservedIP.IsLocal(ip)) return false;
 
             // 0.0.0.0 (IPv4 未指定)
             if (ip.Equals(IPAddress.Any)) { reason = $"0.0.0.0 (未指定地址)"; return true; }
@@ -2887,6 +2904,19 @@ namespace NetInfoCheckerX
             {
                 logger?.Invoke($"错误：服务器备用地址无效: {changedReason}\n{changedEp}", "服务器配置错误");
                 return false;
+            }
+
+            if (changedEp.AddressFamily != originalEp.AddressFamily || changedEp.Port == 0)
+            {
+                logger?.Invoke($"错误：备用地址的地址族或端口无效: {changedEp}", "服务器配置错误");
+                return false;
+            }
+
+            // STUN carries address bytes without the client-side IPv6 interface index.
+            if (changedEp.Address.IsIPv6LinkLocal && changedEp.Address.ScopeId == 0 &&
+                originalEp.Address.IsIPv6LinkLocal && originalEp.Address.ScopeId != 0)
+            {
+                changedEp.Address = new IPAddress(changedEp.Address.GetAddressBytes(), originalEp.Address.ScopeId);
             }
 
             if (changedEp.Address.Equals(originalEp.Address))
@@ -3085,7 +3115,7 @@ namespace NetInfoCheckerX
             }
         }
 
-        private void btnMiaoDong_Click(object sender, EventArgs e)
+        private void btnMiaoDong_LinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
         {
             ShowNatReferenceImage("NAT 类型小白秒懂", "Nat.Stun.XiaoBai.png");
         }
