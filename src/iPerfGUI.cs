@@ -67,6 +67,7 @@ namespace NetInfoCheckerX
         public iPerfGUI()
         {
             InitializeComponent();
+            GuideWindows.Bind(this, lnkGuide, "iPerf");
             this.FormClosing += iPerfGUI_FormClosing;
         }
 
@@ -308,7 +309,7 @@ namespace NetInfoCheckerX
             setStyle(lblServerTitle, yumeyoColor, Color.Empty);
             setStyle(lblClientTitle, yumeyoColor, Color.Empty);
 
-            Control[] labels = { lblServerIP, lblClient, lblClientNIC, lblTime, lblThread, lblLimit };
+            Control[] labels = { lblServerIP, lblClient, lblTime, lblThread, lblLimit };
             foreach (var c in labels) setStyle(c, contrastColor, Color.Empty);
 
             Control[] inputs = { comboServerIP, txtServerPort, txtClientIP, txtClientPort, txtLimit, numTime, numThread, chkWay, chkTCP, chkTop, comboClientNIC };
