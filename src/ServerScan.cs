@@ -24,6 +24,7 @@ namespace NetInfoCheckerX
         public ServerScan()
         {
             InitializeComponent();
+            GuideWindows.Bind(this, lnkGuide, applyTheme: false);
             ConfigureResultsGrid();
             SetupGridCopyMenu();
             txtTimeout.KeyPress += txtTimeout_KeyPress;
@@ -109,12 +110,8 @@ namespace NetInfoCheckerX
 
             lblStatus.BackColor = Color.Transparent;
             lblStatus.ForeColor = accent;
-            linkLabel1.BackColor = Color.Transparent;
-            linkLabel1.ForeColor = accent;
-            linkLabel1.LinkColor = accent;
-            linkLabel1.ActiveLinkColor = accent;
-            linkLabel1.VisitedLinkColor = accent;
-            linkLabel1.DisabledLinkColor = accent;
+            GuideWindows.ApplyLinkTheme(linkLabel1, accent);
+            GuideWindows.ApplyLinkTheme(lnkGuide, accent);
             linkLabel1.LinkVisited = false;
 
             comboNIC.BackColor = controlBackground;
