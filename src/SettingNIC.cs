@@ -74,6 +74,10 @@ namespace NetInfoCheckerX
             => IniFileHelper.GetPrivateProfileString(section, key, defaultValue, buffer, size, filePath);
         private string IniPath => Path.Combine(Application.StartupPath, "NetInfoCheckerX.ini");
         private const string IniSection = "NicSettings";
+        private const string NicRecordsSection = "NicSettingRecords";
+        private const string NicRecordsKey = "Names";
+        private const string NicRecordSectionPrefix = "NicSettingsRecord_";
+        private const string LegacyNicRecordName = "旧记录";
 
         private void MyMouseDown(object sender, MouseEventArgs e)
         {
@@ -84,10 +88,7 @@ namespace NetInfoCheckerX
             }
         }
         private bool _suppressMaskSync = false;
-        private System.Windows.Forms.Timer _btnSaveTimer;
-        private System.Windows.Forms.Timer _btnReadTimer;
-        private bool _btnSavePending = false;
-        private bool _btnReadPending = false;
+        private bool _updatingMacText;
         private bool _loadedIPv6DnsAuto = true;
         private string _loadedIPv6Dns1 = "::";
         private string _loadedIPv6Dns2 = "::";
@@ -135,12 +136,12 @@ namespace NetInfoCheckerX
 
             Color contrastColor = isLight ? Color.Black : Color.White;
             Color textBack = isLight ? Global.colorWhite : Global.themeBlack;
-            Color yumeyoColor = isLight ? Global.Yumeyo : Global.Yumeyo2;
+            Color yumeyoColor = ThemeColorSettings.GetAccentColor(isLight);
             Color btnDarkBack = Color.FromArgb(60, 60, 60);
 
             this.BackColor = isLight ? Global.themeLight : Global.themeBlack;
 
-            Control[] yumeyoLabels = { lblIPV4, lblMask, lblGateway, lblDNS1, lblDNS2, lblIPv6, lblV6DNS1, lblV6DNS2, lblSystemProxyAddress, lblSystemProxyExceptions };
+            Control[] yumeyoLabels = { lblIPV4, lblMask, lblGateway, lblDNS1, lblDNS2, lblIPv6, lblV6DNS1, lblV6DNS2, lblSystemProxyAddress, lblSystemProxyExceptions, lblVersion };
             foreach (var c in yumeyoLabels) { if (c != null) c.ForeColor = yumeyoColor; }
 
             Control[] editControls = { ipIPV4, ipMask, ipGateway, ipDNS1, ipDNS2, txtV6DNS1, txtV6DNS2,
@@ -209,56 +210,52 @@ namespace NetInfoCheckerX
 
         private void SettingNIC_Load(object sender, EventArgs e)
         {
-            this.MouseDown += MyMouseDown;
-            pictureBox2.MouseDown += MyMouseDown;
             this.MinimumSize = this.Size;
             lblVersion.Text = Global.exeName + " " + Global.Version;
             CloudControl.UsedTimesCounter("手动设置网卡");
 
             _ = ApplyNICThemeAsync();
-            foreach (TextBox textBox in new[]
-            {
-                ipIPV4, ipMask, ipGateway, ipDNS1, ipDNS2,
-                txtV6DNS1, txtV6DNS2, txtMAC, txtMask, txtHops,
-                txtSystemProxyAddress, txtSystemProxyPort, txtSystemProxyExceptions
-            })
-            {
-                textBox.CharacterCasing = CharacterCasing.Lower;
-                textBox.TextChanged += ForceLowercaseTextBox;
-            }
 
-            foreach (TextBox textBox in new[] { ipIPV4, ipMask, ipGateway, ipDNS1, ipDNS2, txtV6DNS1, txtV6DNS2 })
-            {
-                IpAddressTextBoxHelper.Attach(textBox);
-            }
             LoadSystemProxySettings();
             RefreshNICList();
-
-            ipIPV4.TextChanged += (s, args) => MarkDirty(ref _ipv4AddressDirty);
-            ipMask.TextChanged += (s, args) => MarkDirty(ref _ipv4AddressDirty);
-            ipGateway.TextChanged += (s, args) => MarkDirty(ref _ipv4AddressDirty);
-            ipDNS1.TextChanged += (s, args) => MarkDirty(ref _ipv4DnsDirty);
-            ipDNS2.TextChanged += (s, args) => MarkDirty(ref _ipv4DnsDirty);
-            checkDHCP.Click += (s, args) => MarkDirty(ref _ipv4AddressDirty);
-            checkDNS.Click += (s, args) => MarkDirty(ref _ipv4DnsDirty);
-
-            ipMask.TextChanged += ipMask_TextChanged;
-            ipMask.Leave += ipMask_Leave;
-            txtMask.TextChanged += txtMask_TextChanged;
-            txtMask.KeyPress += txtMask_KeyPress;
-            btnSave.Click += btnSave_Click;
-            btnRead.Click += btnRead_Click;
-
-            var mainForm = Application.OpenForms["Form1"];
-            if (mainForm != null)
-            {
-                EventHandler refreshTheme = (s2, e2) => _ = ApplyNICThemeAsync();
-                mainForm.Activated += refreshTheme;
-                Disposed += (s2, e2) => mainForm.Activated -= refreshTheme;
-            }
         }
 
-        private static void ForceLowercaseTextBox(object sender, EventArgs e)
+        private void SettingNIC_Activated(object sender, EventArgs e)
+        {
+            _ = ApplyNICThemeAsync();
+        }
+
+        private void IPv4Address_TextChanged(object sender, EventArgs e)
+        {
+            MarkDirty(ref _ipv4AddressDirty);
+        }
+
+        private void IPv4Dns_TextChanged(object sender, EventArgs e)
+        {
+            MarkDirty(ref _ipv4DnsDirty);
+        }
+
+        private void IpAddressTextBox_KeyPress(object sender, KeyPressEventArgs e)
+        {
+            IpAddressTextBoxHelper.OnKeyPress(sender, e);
+        }
+
+        private void IpAddressTextBox_TextChanged(object sender, EventArgs e)
+        {
+            IpAddressTextBoxHelper.OnTextChanged(sender, e);
+        }
+
+        private void checkDHCP_Click(object sender, EventArgs e)
+        {
+            MarkDirty(ref _ipv4AddressDirty);
+        }
+
+        private void checkDNS_Click(object sender, EventArgs e)
+        {
+            MarkDirty(ref _ipv4DnsDirty);
+        }
+
+        private void ForceLowercaseTextBox(object sender, EventArgs e)
         {
             TextBox textBox = sender as TextBox;
             if (textBox == null || string.IsNullOrEmpty(textBox.Text)) return;
@@ -1663,26 +1660,31 @@ namespace NetInfoCheckerX
 
         private void txtMAC_TextChanged(object sender, EventArgs e)
         {
-            txtMAC.TextChanged -= txtMAC_TextChanged;
+            if (_updatingMacText)
+                return;
 
-            int cursorPosition = txtMAC.SelectionStart;
-            string rawText = txtMAC.Text.ToUpper().Replace(":", "");
-
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < rawText.Length; i++)
+            _updatingMacText = true;
+            try
             {
-                sb.Append(rawText[i]);
-                if ((i + 1) % 2 == 0 && (i + 1) < rawText.Length && sb.Length < 17)
+                string rawText = txtMAC.Text.ToUpperInvariant().Replace(":", "");
+
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < rawText.Length; i++)
                 {
-                    sb.Append(":");
+                    sb.Append(rawText[i]);
+                    if ((i + 1) % 2 == 0 && (i + 1) < rawText.Length && sb.Length < 17)
+                    {
+                        sb.Append(":");
+                    }
                 }
+
+                txtMAC.Text = sb.ToString();
+                txtMAC.SelectionStart = txtMAC.Text.Length;
             }
-
-            txtMAC.Text = sb.ToString();
-
-            txtMAC.SelectionStart = txtMAC.Text.Length;
-
-            txtMAC.TextChanged += txtMAC_TextChanged;
+            finally
+            {
+                _updatingMacText = false;
+            }
         }
 
         private void ipMask_TextChanged(object sender, EventArgs e)
@@ -1728,239 +1730,290 @@ namespace NetInfoCheckerX
 
         private void btnSave_Click(object sender, EventArgs e)
         {
-            if (!_btnSavePending)
+            using (var dialog = new NicSettingsRecordDialog(true, GetNicSettingRecordNames(), DeleteNicSettingsRecord))
             {
-                _btnSavePending = true;
-                btnSave.Text = "确认写";
-                btnSave.Font = new Font(btnSave.Font, FontStyle.Bold);
-                btnSave.ForeColor = Color.Gold;
-                if (_btnSaveTimer == null)
-                {
-                    _btnSaveTimer = new System.Windows.Forms.Timer(components) { Interval = 2000 };
-                    _btnSaveTimer.Tick += BtnSaveTimer_Tick;
-                }
-                _btnSaveTimer.Stop();
-                _btnSaveTimer.Start();
-            }
-            else
-            {
-                _btnSaveTimer.Stop();
-                _btnSavePending = false;
-                SaveNicSettings();
-                btnSave.Text = "写成功";
-                _btnSaveTimer.Interval = 1000;
-                _btnSaveTimer.Tick -= BtnSaveTimer_Tick;
-                _btnSaveTimer.Tick += BtnSaveSuccessTimer_Tick;
-                _btnSaveTimer.Start();
+                if (dialog.ShowDialog(this) != DialogResult.OK)
+                    return;
+
+                ShowSaveResult(SaveNicSettings(dialog.RecordName));
             }
         }
 
-        private void BtnSaveTimer_Tick(object sender, EventArgs e)
+        private void ShowSaveResult(bool success)
         {
-            _btnSaveTimer.Stop();
-            _btnSavePending = false;
-            btnSave.Text = "写记录";
+            btnSave.Text = success ? "写成功" : "写失败";
             btnSave.Font = new Font(btnSave.Font, FontStyle.Regular);
-            bool isLight = Global.isThemelight;
-            btnSave.ForeColor = isLight ? Color.Black : Color.White;
+            _btnSaveTimer.Stop();
+            _btnSaveTimer.Interval = 1000;
+            _btnSaveTimer.Start();
         }
 
-        private void BtnSaveSuccessTimer_Tick(object sender, EventArgs e)
+        private void btnSaveTimer_Tick(object sender, EventArgs e)
         {
             _btnSaveTimer.Stop();
             btnSave.Text = "写记录";
-            btnSave.Font = new Font(btnSave.Font, FontStyle.Regular);
-            bool isLight = Global.isThemelight;
-            btnSave.ForeColor = isLight ? Color.Black : Color.White;
-            _btnSaveTimer.Tick -= BtnSaveSuccessTimer_Tick;
-            _btnSaveTimer.Tick += BtnSaveTimer_Tick;
-            _btnSaveTimer.Interval = 2000;
+            btnSave.ForeColor = Global.isThemelight ? Color.Black : Color.White;
         }
 
         private void btnRead_Click(object sender, EventArgs e)
         {
-            if (!_btnReadPending)
+            using (var dialog = new NicSettingsRecordDialog(false, GetNicSettingRecordNames(), DeleteNicSettingsRecord))
             {
-                _btnReadPending = true;
-                btnRead.Text = "确认读";
-                btnRead.Font = new Font(btnRead.Font, FontStyle.Bold);
-                btnRead.ForeColor = Color.Gold;
-                if (_btnReadTimer == null)
-                {
-                    _btnReadTimer = new System.Windows.Forms.Timer(components) { Interval = 2000 };
-                    _btnReadTimer.Tick += BtnReadTimer_Tick;
-                }
-                _btnReadTimer.Stop();
-                _btnReadTimer.Start();
-            }
-            else
-            {
-                _btnReadTimer.Stop();
-                _btnReadPending = false;
-                LoadNicSettings();
-                BtnReadReset();
+                if (dialog.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dialog.RecordName))
+                    LoadNicSettings(GetNicSettingsSection(dialog.RecordName));
             }
         }
 
-        private void BtnReadTimer_Tick(object sender, EventArgs e)
+        private List<string> GetNicSettingRecordNames()
         {
-            _btnReadTimer.Stop();
-            _btnReadPending = false;
-            BtnReadReset();
+            var names = new List<string>();
+            var read = IniFileHelper.ReadSnapshot(IniPath, 65536);
+            string encodedNames = read(NicRecordsSection, NicRecordsKey, string.Empty);
+            foreach (string encodedName in encodedNames.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string name = DecodeNicRecordName(encodedName);
+                if (!string.IsNullOrWhiteSpace(name) && !names.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    names.Add(name);
+            }
+
+            if (HasLegacyNicSettings() && !names.Contains(LegacyNicRecordName, StringComparer.OrdinalIgnoreCase))
+                names.Insert(0, LegacyNicRecordName);
+            return names;
         }
 
-        private void BtnReadReset()
-        {
-            btnRead.Text = "读记录";
-            btnRead.Font = new Font(btnRead.Font, FontStyle.Regular);
-            bool isLight = Global.isThemelight;
-            btnRead.ForeColor = isLight ? Color.Black : Color.White;
-        }
-
-        private void SaveNicSettings()
+        private bool DeleteNicSettingsRecord(string recordName)
         {
             try
             {
-                WritePrivateProfileString(IniSection, "DHCP", checkDHCP.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "IP", ipIPV4.Text, IniPath);
-                WritePrivateProfileString(IniSection, "Mask", ipMask.Text, IniPath);
-                WritePrivateProfileString(IniSection, "Gateway", ipGateway.Text, IniPath);
-                WritePrivateProfileString(IniSection, "DNSAuto", checkDNS.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "DNS1", ipDNS1.Text, IniPath);
-                WritePrivateProfileString(IniSection, "DNS2", ipDNS2.Text, IniPath);
-                WritePrivateProfileString(IniSection, "HopsChecked", checkHops.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "Hops", txtHops.Text, IniPath);
-                WritePrivateProfileString(IniSection, "ChangeIPV6", checkChangeIPV6State.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "IPV6State", checkIPV6State.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "DHCPv6", checkDHCPv6.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "DHCPv6DNS", checkDHCPv6DNS.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "SLAAC", checkSLAAC.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "SLAACDNS", checkSLAACDNS.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "IPv6DNSAuto", checkIPv6DNS.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "IPv6DNS1", txtV6DNS1.Text, IniPath);
-                WritePrivateProfileString(IniSection, "IPv6DNS2", txtV6DNS2.Text, IniPath);
-                WritePrivateProfileString(IniSection, "MACChecked", checkMAC.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "MAC", txtMAC.Text, IniPath);
-                WritePrivateProfileString(IniSection, "CIDRMask", txtMask.Text, IniPath);
-                WritePrivateProfileString(IniSection, "SystemProxyEnabled", checkSystemProxyEnabled.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "SystemProxyAddress", txtSystemProxyAddress.Text, IniPath);
-                WritePrivateProfileString(IniSection, "SystemProxyPort", txtSystemProxyPort.Text, IniPath);
-                WritePrivateProfileString(IniSection, "SystemProxyBypassLocal", checkSystemProxyBypassLocal.Checked ? "1" : "0", IniPath);
-                WritePrivateProfileString(IniSection, "SystemProxyExceptions", string.Join(";", SplitProxyExceptions(txtSystemProxyExceptions.Text)), IniPath);
+                List<string> names = GetNicSettingRecordNames();
+                string existingName = names.FirstOrDefault(name =>
+                    string.Equals(name, recordName, StringComparison.OrdinalIgnoreCase));
+                if (existingName == null)
+                    return false;
+
+                string section = GetNicSettingsSection(existingName);
+                string encodedNames = string.Join(",", names
+                    .Where(name => !string.Equals(name, existingName, StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(name, LegacyNicRecordName, StringComparison.OrdinalIgnoreCase))
+                    .Select(EncodeNicRecordName));
+
+                return IniFileHelper.DeleteSectionAndWriteValue(
+                    section, NicRecordsSection, NicRecordsKey, encodedNames, IniPath);
             }
-            catch { }
+            catch { return false; }
         }
 
-        private void LoadNicSettings()
+        private bool HasLegacyNicSettings()
+        {
+            var read = IniFileHelper.ReadSnapshot(IniPath, 4096);
+            return new[] { "DHCP", "IP", "Mask", "Gateway", "DNSAuto", "IPv6DNS1", "SystemProxyEnabled" }
+                .Any(key => !string.IsNullOrEmpty(read(IniSection, key, string.Empty)));
+        }
+
+        private static string EncodeNicRecordName(string name)
+        {
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(name))
+                .TrimEnd('=')
+                .Replace('+', '-')
+                .Replace('/', '_');
+        }
+
+        private static string DecodeNicRecordName(string encodedName)
+        {
+            try
+            {
+                string base64 = encodedName.Replace('-', '+').Replace('_', '/');
+                switch (base64.Length % 4)
+                {
+                    case 2: base64 += "=="; break;
+                    case 3: base64 += "="; break;
+                }
+                return Encoding.UTF8.GetString(Convert.FromBase64String(base64));
+            }
+            catch { return null; }
+        }
+
+        private string GetNicSettingsSection(string recordName)
+        {
+            if (string.Equals(recordName, LegacyNicRecordName, StringComparison.OrdinalIgnoreCase)
+                && HasLegacyNicSettings())
+                return IniSection;
+            return NicRecordSectionPrefix + EncodeNicRecordName(recordName);
+        }
+
+        private bool SaveNicSettings(string recordName)
+        {
+            try
+            {
+                recordName = (recordName ?? string.Empty).Trim();
+                if (recordName.Length == 0)
+                    return false;
+
+                List<string> names = GetNicSettingRecordNames();
+                string existingName = names.FirstOrDefault(name => string.Equals(name, recordName, StringComparison.OrdinalIgnoreCase));
+                if (existingName != null)
+                    recordName = existingName;
+
+                string section = GetNicSettingsSection(recordName);
+                var values = new[]
+                {
+                    new KeyValuePair<string, string>("DHCP", checkDHCP.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("IP", ipIPV4.Text),
+                    new KeyValuePair<string, string>("Mask", ipMask.Text),
+                    new KeyValuePair<string, string>("Gateway", ipGateway.Text),
+                    new KeyValuePair<string, string>("DNSAuto", checkDNS.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("DNS1", ipDNS1.Text),
+                    new KeyValuePair<string, string>("DNS2", ipDNS2.Text),
+                    new KeyValuePair<string, string>("HopsChecked", checkHops.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("Hops", txtHops.Text),
+                    new KeyValuePair<string, string>("ChangeIPV6", checkChangeIPV6State.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("IPV6State", checkIPV6State.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("DHCPv6", checkDHCPv6.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("DHCPv6DNS", checkDHCPv6DNS.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("SLAAC", checkSLAAC.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("SLAACDNS", checkSLAACDNS.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("IPv6DNSAuto", checkIPv6DNS.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("IPv6DNS1", txtV6DNS1.Text),
+                    new KeyValuePair<string, string>("IPv6DNS2", txtV6DNS2.Text),
+                    new KeyValuePair<string, string>("MACChecked", checkMAC.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("MAC", txtMAC.Text),
+                    new KeyValuePair<string, string>("CIDRMask", txtMask.Text),
+                    new KeyValuePair<string, string>("SystemProxyEnabled", checkSystemProxyEnabled.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("SystemProxyAddress", txtSystemProxyAddress.Text),
+                    new KeyValuePair<string, string>("SystemProxyPort", txtSystemProxyPort.Text),
+                    new KeyValuePair<string, string>("SystemProxyBypassLocal", checkSystemProxyBypassLocal.Checked ? "1" : "0"),
+                    new KeyValuePair<string, string>("SystemProxyExceptions", string.Join(";", SplitProxyExceptions(txtSystemProxyExceptions.Text)))
+                };
+
+                if (!IniFileHelper.WriteValues(section, IniPath, values))
+                    return false;
+
+                if (!string.Equals(section, IniSection, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!names.Contains(recordName, StringComparer.OrdinalIgnoreCase))
+                        names.Add(recordName);
+                    string encodedNames = string.Join(",", names
+                        .Where(name => !string.Equals(name, LegacyNicRecordName, StringComparison.OrdinalIgnoreCase))
+                        .Select(EncodeNicRecordName));
+                    if (WritePrivateProfileString(NicRecordsSection, NicRecordsKey, encodedNames, IniPath) == 0)
+                        return false;
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private void LoadNicSettings(string section)
         {
             try
             {
                 _suppressMaskSync = true;
                 var sb = new StringBuilder(4096);
+                const string missingValue = "\u0001";
                 string val;
 
-                GetPrivateProfileString(IniSection, "DHCP", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkDHCP.Checked = val == "1";
+                GetPrivateProfileString(section, "DHCP", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkDHCP.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "IP", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) ipIPV4.Text = val;
+                GetPrivateProfileString(section, "IP", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) ipIPV4.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "Mask", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) ipMask.Text = val;
+                GetPrivateProfileString(section, "Mask", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) ipMask.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "Gateway", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) ipGateway.Text = val;
+                GetPrivateProfileString(section, "Gateway", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) ipGateway.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "DNSAuto", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkDNS.Checked = val == "1";
+                GetPrivateProfileString(section, "DNSAuto", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkDNS.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "DNS1", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) ipDNS1.Text = val;
+                GetPrivateProfileString(section, "DNS1", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) ipDNS1.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "DNS2", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) ipDNS2.Text = val;
+                GetPrivateProfileString(section, "DNS2", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) ipDNS2.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "HopsChecked", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkHops.Checked = val == "1";
+                GetPrivateProfileString(section, "HopsChecked", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkHops.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "Hops", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) txtHops.Text = val;
+                GetPrivateProfileString(section, "Hops", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) txtHops.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "ChangeIPV6", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkChangeIPV6State.Checked = val == "1";
+                GetPrivateProfileString(section, "ChangeIPV6", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkChangeIPV6State.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "IPV6State", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkIPV6State.Checked = val == "1";
+                GetPrivateProfileString(section, "IPV6State", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkIPV6State.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "DHCPv6", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkDHCPv6.Checked = val == "1";
+                GetPrivateProfileString(section, "DHCPv6", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkDHCPv6.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "DHCPv6DNS", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkDHCPv6DNS.Checked = val == "1";
+                GetPrivateProfileString(section, "DHCPv6DNS", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkDHCPv6DNS.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "SLAAC", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkSLAAC.Checked = val == "1";
+                GetPrivateProfileString(section, "SLAAC", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkSLAAC.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "SLAACDNS", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkSLAACDNS.Checked = val == "1";
+                GetPrivateProfileString(section, "SLAACDNS", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkSLAACDNS.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "IPv6DNSAuto", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkIPv6DNS.Checked = val == "1";
+                GetPrivateProfileString(section, "IPv6DNSAuto", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkIPv6DNS.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "IPv6DNS1", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) txtV6DNS1.Text = val;
+                GetPrivateProfileString(section, "IPv6DNS1", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) txtV6DNS1.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "IPv6DNS2", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) txtV6DNS2.Text = val;
+                GetPrivateProfileString(section, "IPv6DNS2", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) txtV6DNS2.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "MACChecked", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkMAC.Checked = val == "1";
+                GetPrivateProfileString(section, "MACChecked", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkMAC.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "MAC", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) txtMAC.Text = val;
+                GetPrivateProfileString(section, "MAC", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) txtMAC.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "CIDRMask", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) txtMask.Text = val;
+                GetPrivateProfileString(section, "CIDRMask", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) txtMask.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "SystemProxyEnabled", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkSystemProxyEnabled.Checked = val == "1";
+                GetPrivateProfileString(section, "SystemProxyEnabled", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkSystemProxyEnabled.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "SystemProxyAddress", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) txtSystemProxyAddress.Text = val;
+                GetPrivateProfileString(section, "SystemProxyAddress", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) txtSystemProxyAddress.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "SystemProxyPort", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) txtSystemProxyPort.Text = val;
+                GetPrivateProfileString(section, "SystemProxyPort", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) txtSystemProxyPort.Text = val;
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "SystemProxyBypassLocal", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) checkSystemProxyBypassLocal.Checked = val == "1";
+                GetPrivateProfileString(section, "SystemProxyBypassLocal", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) checkSystemProxyBypassLocal.Checked = val == "1";
                 sb.Clear();
 
-                GetPrivateProfileString(IniSection, "SystemProxyExceptions", "", sb, sb.Capacity, IniPath);
-                if (!string.IsNullOrEmpty(val = sb.ToString())) txtSystemProxyExceptions.Text = string.Join(";", SplitProxyExceptions(val));
+                GetPrivateProfileString(section, "SystemProxyExceptions", missingValue, sb, sb.Capacity, IniPath);
+                if ((val = sb.ToString()) != missingValue) txtSystemProxyExceptions.Text = string.Join(";", SplitProxyExceptions(val));
                 sb.Clear();
                 UpdateSystemProxyControlsEnabledState();
             }
@@ -1970,5 +2023,6 @@ namespace NetInfoCheckerX
                 _suppressMaskSync = false;
             }
         }
+
     }
 }
