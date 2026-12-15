@@ -127,6 +127,7 @@ namespace NetInfoCheckerX
         public DNSTest()
         {
             InitializeComponent();
+            GuideWindows.Bind(this, lnkGuide);
             InitDnsRows();
         }
 
