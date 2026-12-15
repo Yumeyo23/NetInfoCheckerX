@@ -38,6 +38,7 @@ namespace NetInfoCheckerX
         private readonly ContextMenuStrip gridCopyMenu;
         private readonly ToolStripItem copyCellItem, copyRowItem;
         private readonly DataGridViewColumn[] fitContentColumns;
+        private float accessColumnScale = 1F;
         private readonly Timer connectionTimer;
         private HashSet<WlanConnection> connections = new HashSet<WlanConnection>();
         private HashSet<HotspotKey> connectedHotspots = new HashSet<HotspotKey>();
@@ -82,7 +83,7 @@ namespace NetInfoCheckerX
             connectionTimer = new Timer(components) { Interval = 2000 };
             connectionTimer.Tick += RefreshConnections;
             rangeButtons = new[] { range1, range2, range3, range4 };
-            fitContentColumns = new[] { signal, ssid, mac, band, channel, streams, uptime };
+            fitContentColumns = new[] { signal, ssid, mac, band, channel, streams, width, uptime };
             access.Scroll += (_, args) =>
             {
                 if (args.ScrollOrientation == ScrollOrientation.VerticalScroll) QueueFitAccessColumns();
@@ -275,8 +276,43 @@ namespace NetInfoCheckerX
             BeginInvoke(new Action(SizeGrids));
         }
 
+        private void SizeSettings(float scale)
+        {
+            // Reapply the 96-DPI layout from logical units after WinForms scales nested panels.
+            int Px(int value) => (int)Math.Round(value * scale, MidpointRounding.AwayFromZero);
+            options.SuspendLayout();
+            try
+            {
+                options.Padding = new Padding(Px(10));
+                foreach (Control row in options.Controls) row.Margin = new Padding(Px(3));
+                foreach (TableLayoutPanel row in new[] { intervalRow, expiryRow, cacheFilterRow, axisRow })
+                {
+                    row.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                    foreach (Control item in row.Controls)
+                    {
+                        int column = row.GetColumn(item);
+                        item.Margin = new Padding(Px(column == 0 ? 6 : 4), Px(2),
+                            Px(column == row.ColumnCount - 1 ? 3 : 5), Px(2));
+                    }
+                }
+                seconds.Width = Px(75);
+                timeoutSeconds.Width = Px(70);
+                expirySeconds.Width = cacheAgeSeconds.Width = Px(65);
+                axisMin.Width = axisMax.Width = Px(62);
+                channelColorTitle.Margin = new Padding(Px(6), Px(6), Px(3), Px(2));
+                foreach (Control item in channelColorRow.Controls) item.Margin = new Padding(Px(3));
+            }
+            finally { options.ResumeLayout(true); }
+        }
+
         private void SizeGrids()
         {
+            SizeSettings(DpiHelper.GetScale(this));
+            var horizontalView = CaptureAccessHorizontalView();
+            float scale = DpiHelper.GetScale(access);
+            float columnScaleChange = scale / accessColumnScale;
+            accessColumnScale = scale;
+
             foreach (var grid in new[] { access, channels })
             {
                 int margin = Math.Max(2, (int)Math.Ceiling(3 * grid.DeviceDpi / 96.0));
@@ -290,16 +326,25 @@ namespace NetInfoCheckerX
                     grid.ColumnHeadersHeight = height;
                     foreach (DataGridViewColumn col in grid.Columns)
                     {
+                        int previousWidth = col.Width;
                         int textWidth = TextRenderer.MeasureText(g, col.HeaderText, header).Width;
                         col.MinimumWidth = grid == access ? Math.Min(textWidth + 2 * margin, 24 * grid.DeviceDpi / 96)
                             : textWidth + 7 * margin;
+                        // WinForms columns use pixel widths. Scale the existing width once per DPI change.
+                        if (grid == access && columnScaleChange != 1F && !fitContentColumns.Contains(col))
+                        {
+                            int scaledWidth = (int)Math.Round(previousWidth * columnScaleChange, MidpointRounding.AwayFromZero);
+                            col.Width = Math.Max(col.MinimumWidth, Math.Min(65536, scaledWidth));
+                        }
                     }
                     int rowHeight = (int)Math.Ceiling(grid.Font.GetHeight(g)) + 2 * margin;
                     grid.RowTemplate.Height = rowHeight;
                     foreach (DataGridViewRow row in grid.Rows) row.Height = rowHeight;
                 }
             }
-            FitAccessColumns();
+            FitAccessColumns(preserveHorizontalView: false);
+            RestoreAccessHorizontalView((horizontalView.Column, (int)Math.Round(horizontalView.HiddenWidth * columnScaleChange),
+                (int)Math.Round(horizontalView.Offset * columnScaleChange)));
         }
 
         private void ApplyTheme()
@@ -854,10 +899,13 @@ namespace NetInfoCheckerX
         {
             if (!access.Visible) return;
             var horizontalView = preserveHorizontalView ? CaptureAccessHorizontalView() : default;
+            // Preferred width already includes the text. Add only the extra padding needed above 100%.
+            int extraPadding = Math.Max(0, (int)Math.Ceiling(6 * (accessColumnScale - 1F)));
             foreach (var column in fitContentColumns)
             {
                 var mode = column == uptime ? DataGridViewAutoSizeColumnMode.AllCells : DataGridViewAutoSizeColumnMode.DisplayedCells;
-                int preferred = Math.Max(column.MinimumWidth, column.GetPreferredWidth(mode, true));
+                int measured = Math.Min(65536, column.GetPreferredWidth(mode, true) + extraPadding);
+                int preferred = Math.Max(column.MinimumWidth, measured);
                 if (column.Width != preferred) column.Width = preferred;
             }
             if (preserveHorizontalView) RestoreAccessHorizontalView(horizontalView);
