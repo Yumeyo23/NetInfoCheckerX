@@ -111,6 +111,7 @@ Next Generation of [NetInfoChecker](https://github.com/Yumeyo23/NetInfoChecker) 
 | [SpeedTest.Net 节点](https://github.com/SukkaW/speedtest-net-servers) | MIT | 多出口测试 SpeedTest.Net 节点列表|
 | [IEEE 官方 MAC 地址表](http://standards-oui.ieee.org/oui/oui.csv)、[Wireshark MAC 地址表](https://www.wireshark.org/download/automated/data/manuf.gz) | / | 用于手动查询 MAC 地址，数据文件未修改 |
 | [NATMap](https://github.com/heiher/natmap) | MIT | NATMap映射工具GUI |
+| [SSH.NET](https://www.nuget.org/packages/SSH.NET) | MIT | 简单SSH/Telnet |
 | [MaxMindCN](https://github.com/ljxi/GeoCN)  | / | IP 地理位置数据库 （内置）|
 | [IP2Region](https://github.com/lionsoul2014/ip2region)  | Apache-2.0 OR MIT | IP 地理位置数据库 （内置）|
 | [Merged-IP-Data](https://github.com/NetworkCats/Merged-IP-Data) | MIT (项目), GeoLite2/IPinfo (CC BY-SA 4.0), DB-IP (CC BY 4.0), Origin ASN (CDLA-Permissive 2.0), OpenProxyDB (CC0 1.0), X4B (MIT), NordVPN | IP 地理位置数据库（仅支持读取，不附带，自行下载） |
