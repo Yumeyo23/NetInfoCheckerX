@@ -632,7 +632,8 @@ namespace NetInfoCheckerX
 
         private void PingPP_Load(object sender, EventArgs e)
         {
-            _outputFonts = new RichOutputFonts(richTextBox1, this, toolTip1);
+            _outputFonts = new RichOutputFonts(richTextBox1, this, toolTip1,
+                OutputSizeKey.PingFontSize, OutputSizeKey.PingHighDpiFontSize);
             CleanupTempFiles();
             AppendColorText("✧ 正在检查系统环境，请稍候 ✧\n", Color.White, true);
             RadioProtocol_CheckedChanged(radioICMP, null);
@@ -1621,7 +1622,7 @@ namespace NetInfoCheckerX
             _fatalErrorMessage = $"[ICMP] 未知地址族 {addrFamily}";
         }
 
-        private static byte[] BuildIcmpEchoPacket(byte type, byte code, ushort identifier, ushort sequence, byte[] payload)
+        internal static byte[] BuildIcmpEchoPacket(byte type, byte code, ushort identifier, ushort sequence, byte[] payload)
         {
             int headerLen = 8;
             byte[] packet = new byte[headerLen + payload.Length];
@@ -2224,18 +2225,8 @@ namespace NetInfoCheckerX
 
             AppendColorText(settingsLine, Color.LightPink, true);
 
-            var activeSettingHints = new List<string>();
-            if (AppSettings.DisablePingLineChart)
-                activeSettingHints.Add("禁用折线图");
-            if (AppSettings.PingSplitByRows && GetPingFrequency() >= MinTickForOutputFilter)
-                activeSettingHints.Add($"按行数分片（{AppSettings.PingOutputRowsK}k 行）");
-            if (_outputThresholdMs.HasValue)
-                activeSettingHints.Add($"成功结果仅显示延迟 > {_outputThresholdMs.Value}ms（超时和错误仍显示）");
-
-            if (activeSettingHints.Count > 0)
-            {
-                AppendColorText("[提示] 当前已设置 " + string.Join("/", activeSettingHints), Color.Yellow, true);
-            }
+            string notice = _outputFonts.SettingsNotice(GetPingFrequency());
+            if (notice != null) AppendColorText(notice, Color.Yellow, true);
 
             AppendColorText(string.Empty, Color.White, true);
         }
