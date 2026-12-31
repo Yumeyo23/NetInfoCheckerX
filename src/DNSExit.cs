@@ -100,7 +100,8 @@ namespace NetInfoCheckerX
             _geoProvider = Api2.ReadConfiguredOnlineProvider(IniSection, "DNSExitGEO", IniPath);
             Text = BaseTitle;
             ApplyDNSExitTheme();
-            UpdateWindowsDnsPolicyButton();
+            DpiHelper.ApplyGridRowHeight(dataGridView1);
+            dataGridView1.DpiChangedAfterParent += (s, args) => DpiHelper.ApplyGridRowHeight(dataGridView1);
             lblVersion.Text = Global.exeName + " " + Global.Version;
             CloudControl.UsedTimesCounter("DNS泄漏");
         }
@@ -1017,13 +1018,7 @@ namespace NetInfoCheckerX
                 "系统代理说明", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
-        private void UpdateWindowsDnsPolicyButton()
-        {
-            bool disabled = IsSmartMultiHomedNameResolutionDisabled();
-            btnSetWinDNS.Text = disabled ? "恢复默认DNS优化" : "禁用跨网卡DNS优化";
-        }
-
-        private static bool IsSmartMultiHomedNameResolutionDisabled()
+        private static bool? IsSmartMultiHomedNameResolutionDisabled()
         {
             try
             {
@@ -1036,34 +1031,35 @@ namespace NetInfoCheckerX
                     DnsClientPolicyPath, false))
                 {
                     object value = key?.GetValue(DisableSmartNameResolutionValue);
-                    return value != null && Convert.ToInt32(value) == 1;
+                    if (value == null) return false;
+                    if (value is int policy && (policy == 0 || policy == 1))
+                        return policy == 1;
+                    return null;
                 }
             }
             catch
             {
-                return false;
+                return null;
             }
         }
 
         private void btnSetWinDNS_Click(object sender, EventArgs e)
         {
-            bool currentlyDisabled = IsSmartMultiHomedNameResolutionDisabled();
-            string message = currentlyDisabled
-                ? "【启用】Windows跨网卡DNS优化（智能多宿主名称解析），点击确认\r\n\r\n" +
-                  "此设置需要管理员权限，建议重启确保生效"
+            bool restoreDefault = IsSmartMultiHomedNameResolutionDisabled() != false;
+            string message = restoreDefault
+                ? "系统跨网卡DNS优化似乎已禁用。还原默认吗？"
                 : "【禁用】Windows跨网卡DNS优化（智能多宿主名称解析），点击确认\r\n\r\n" +
                   "此设置需要管理员权限，建议重启确保生效";
 
             if (MessageBox.Show(message, "操作确认", MessageBoxButtons.YesNo,
-                currentlyDisabled ? MessageBoxIcon.Question : MessageBoxIcon.Warning) !=
+                restoreDefault ? MessageBoxIcon.Question : MessageBoxIcon.Warning) !=
                 DialogResult.Yes)
                 return;
 
-            bool expectedDisabled = !currentlyDisabled;
+            bool expectedDisabled = !restoreDefault;
             if (!RunElevatedDnsPolicyCommand(expectedDisabled)) return;
 
-            bool actualDisabled = IsSmartMultiHomedNameResolutionDisabled();
-            UpdateWindowsDnsPolicyButton();
+            bool? actualDisabled = IsSmartMultiHomedNameResolutionDisabled();
             if (actualDisabled != expectedDisabled)
             {
                 MessageBox.Show(
