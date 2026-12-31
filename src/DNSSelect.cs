@@ -3,12 +3,14 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 namespace NetInfoCheckerX
@@ -267,10 +269,11 @@ namespace NetInfoCheckerX
                 cts = new CancellationTokenSource();
                 CancellationToken token = cts.Token;
                 remainingSeconds = Global.isUnlimitedTime ? 0 : 300;
-                richServer1.Text = String.Empty;
-                richServer2.Text = String.Empty;
-                richServer3.Text = String.Empty;
-                richServer4.Text = String.Empty;
+                foreach (var box in new[] { richServer1, richServer2, richServer3, richServer4 })
+                {
+                    box.Clear();
+                    toolTip1.SetToolTip(box, null);
+                }
                 timer1.Start();
                 for (int i = 1; i <= 4; i++)
                 {
@@ -280,16 +283,15 @@ namespace NetInfoCheckerX
                     RadioButton rbDoh = (RadioButton)this.Controls.Find("radioDOH" + i, true)[0];
                     RichTextBox rtb = (RichTextBox)this.Controls.Find("richServer" + i, true)[0];
 
-                    rtb.Clear();
                     if (!string.IsNullOrEmpty(cb.Text))
                     {
                         string serverAddr = cb.Text;
                         bool isDohMode = rbDoh.Checked;
-                        int index = i;
+                        toolTip1.SetToolTip(rtb, $"{serverAddr}\r\n等待首次解析…");
 
                         _ = Task.Run(async () =>
                         {
-                            await StartTestLoop(index, serverAddr, isDohMode, tld, bindAddress, timeout, token);
+                            await StartTestLoop(rtb, serverAddr, isDohMode, tld, bindAddress, timeout, token);
                         }, token);
                     }
 
@@ -302,133 +304,179 @@ namespace NetInfoCheckerX
             }
         }
 
-        //DNS方法
-        private async Task<(long elapsed, TestResultStatus status)> UdpDnsTest(string server,
-            string domain, IPAddress bindAddress, int timeout, CancellationToken token)
+        private sealed class QueryResult
         {
-            if (token.IsCancellationRequested) return (-1, TestResultStatus.NetworkError);
+            public long Elapsed = -1;
+            public TestResultStatus Status = TestResultStatus.NetworkError;
+            public List<string> Addresses = new List<string>();
+            public string Error;
 
+            public string Describe(bool ipv6)
+            {
+                string title = ipv6 ? "IPv6 (AAAA)" : "IPv4 (A)";
+                string text = Elapsed < 0 ? title : $"{title} {Elapsed} ms";
+                if (Addresses.Count > 0)
+                {
+                    var lines = DNSTest.ChunkLines(Addresses, ipv6 ? 2 : 4);
+                    text += $" ({Addresses.Count}):\r\n    " + string.Join("\r\n    ", lines);
+                }
+                else if (string.IsNullOrEmpty(Error))
+                    text += ": 无记录";
+
+                if (!string.IsNullOrEmpty(Error))
+                    text += "\r\n    " + Error;
+                return text;
+            }
+        }
+
+        private static async Task<IPAddress> ResolveServerAsync(string server, IPAddress bindAddress)
+        {
             AddressFamily? family = bindAddress?.AddressFamily;
-            IPAddress serverAddr;
+            IPAddress address;
             if (server == "系统默认")
             {
-                serverAddr = NicHelper.GetFirstSystemDns(family ?? AddressFamily.InterNetwork);
-                if (serverAddr == null && !family.HasValue)
-                    serverAddr = NicHelper.GetFirstSystemDns(AddressFamily.InterNetworkV6);
+                address = NicHelper.GetFirstSystemDns(family ?? AddressFamily.InterNetwork);
+                if (address == null && !family.HasValue)
+                    address = NicHelper.GetFirstSystemDns(AddressFamily.InterNetworkV6);
             }
-            else if (!IPAddress.TryParse(server, out serverAddr))
+            else if (!IPAddress.TryParse(server, out address))
             {
-                try
-                {
-                    var hosts = await Dns.GetHostAddressesAsync(server);
-                    serverAddr = Array.Find(hosts, host => !family.HasValue || host.AddressFamily == family.Value);
-                }
-                catch { return (-1, TestResultStatus.NetworkError); }
+                var hosts = await Dns.GetHostAddressesAsync(server);
+                address = Array.Find(hosts, host => !family.HasValue || host.AddressFamily == family.Value);
             }
-            if (serverAddr == null || (family.HasValue && serverAddr.AddressFamily != family.Value) ||
-                token.IsCancellationRequested)
-                return (-1, TestResultStatus.NetworkError);
 
-            IPEndPoint remoteEP = new IPEndPoint(serverAddr, 53);
-            Stopwatch sw = new Stopwatch();
-            using (Socket socket = new Socket(remoteEP.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
+            if (address == null || (family.HasValue && address.AddressFamily != family.Value))
+                throw new InvalidOperationException("未找到与所选网卡地址族匹配的 DNS 服务器。");
+            return address;
+        }
+
+        private static QueryResult UdpDnsTest(IPAddress server, string domain, IPAddress bindAddress,
+            int timeout, bool ipv6, CancellationToken token)
+        {
+            try
             {
-                try
+                token.ThrowIfCancellationRequested();
+                using (var socket = new Socket(server.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
+                using (token.Register(() => socket.Close()))
                 {
                     if (bindAddress != null)
                         socket.Bind(new IPEndPoint(bindAddress, 0));
-                    // 兼容模式由系统根据目标地址选择网卡和源地址。
-                    socket.Connect(remoteEP);
+                    socket.Connect(server, 53);
                     socket.ReceiveTimeout = timeout;
-                    byte[] request = BuildDnsQueryPacket(domain);
-
-                    sw.Start();
+                    byte[] request = DNSTest.BuildDnsQuery(domain, ipv6);
+                    byte[] response = new byte[65535];
+                    var sw = Stopwatch.StartNew();
                     socket.Send(request);
-                    byte[] response = new byte[512];
-
-                    // 注意：Socket.ReceiveFrom 是同步阻塞的，它不直接支持 Token
-                    // 但我们可以通过 catch 块和后续检查来拦截
-                    int responseLength = socket.Receive(response);
+                    int length = socket.Receive(response);
                     sw.Stop();
 
-                    if (token.IsCancellationRequested || responseLength < 12)
-                        return (-1, TestResultStatus.NetworkError);
+                    if (length < 12 || response[0] != request[0] || response[1] != request[1] ||
+                        (response[2] & 0x80) == 0)
+                        return new QueryResult { Error = "无效的 DNS 响应" };
 
-                    int rcode = response[3] & 0x0F;
-                    return rcode == 0 ? (sw.ElapsedMilliseconds, TestResultStatus.Success) : (sw.ElapsedMilliseconds, TestResultStatus.LogicError);
+                    int code = response[3] & 15;
+                    var addresses = ipv6 ? DNSTest.ParseDnsAAAARecords(response, length)
+                                         : DNSTest.ParseDnsARecords(response, length);
+                    return CreateResult(sw.ElapsedMilliseconds, code, addresses, (response[2] & 2) != 0, null);
                 }
-                catch { return (-1, TestResultStatus.NetworkError); }
             }
-
-        }
-
-        // 手动构造DNS包，不需要深究，直接复制即可
-        private byte[] BuildDnsQueryPacket(string domain)
-        {
-            List<byte> packet = new List<byte>();
-            // Header: ID(2), Flags(2), Questions(2), AnswerRRs(2), AuthorityRRs(2), AdditionalRRs(2)
-            packet.AddRange(new byte[] { 0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });
-
-            // Question: 把域名 163.com 变成 [3]163[3]com[0] 这种格式
-            string[] parts = domain.Split('.');
-            foreach (string part in parts)
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut)
             {
-                packet.Add((byte)part.Length);
-                packet.AddRange(Encoding.ASCII.GetBytes(part));
+                return new QueryResult { Error = $"查询超时（{timeout} ms）" };
             }
-            packet.Add(0x00); // 结束符
-
-            // Type A (0x0001), Class IN (0x0001)
-            packet.AddRange(new byte[] { 0x00, 0x01, 0x00, 0x01 });
-            return packet.ToArray();
+            catch (Exception ex)
+            {
+                return new QueryResult { Error = ex.GetBaseException().Message };
+            }
         }
 
-        //DOH测试方法
-        private async Task<(long elapsed, TestResultStatus status)> DohDnsTest(string baseUrl,
-            string domain, int timeout, CancellationToken token)
+        private sealed class DohResponse
         {
-            // 点了停止直接返回失败，不再发起新请求
-            if (token.IsCancellationRequested) return (-1, TestResultStatus.NetworkError);
+            public int? Status { get; set; }
+            public bool TC { get; set; }
+            public string Comment { get; set; }
+            public DohRecord[] Answer { get; set; }
+        }
 
-            string fullUrl = baseUrl;
-            if (!fullUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)) fullUrl = "https://" + fullUrl;
-            if (!fullUrl.Contains("/resolve") && !fullUrl.Contains("/dns-query")) fullUrl = fullUrl.TrimEnd('/') + "/resolve";
-            fullUrl += (fullUrl.Contains("?") ? "&" : "?") + $"name={domain}&type=1";
+        private sealed class DohRecord
+        {
+            public int Type { get; set; }
+            public string Data { get; set; }
+        }
 
-            Stopwatch sw = new Stopwatch();
+        private static QueryResult CreateResult(long elapsed, int code, List<string> addresses,
+            bool truncated, string comment)
+        {
+            var errors = new List<string>();
+            switch (code)
+            {
+                case 0: break;
+                case 1: errors.Add("格式错误 (FORMERR)"); break;
+                case 2: errors.Add("服务器故障 (SERVFAIL)"); break;
+                case 3: errors.Add("域名不存在 (NXDOMAIN)"); break;
+                case 4: errors.Add("不支持该查询 (NOTIMP)"); break;
+                case 5: errors.Add("服务器拒绝查询 (REFUSED)"); break;
+                default: errors.Add($"解析失败 (RCODE {code})"); break;
+            }
+            if (truncated) errors.Add("服务器返回的响应已截断 (TC)");
+            if (!string.IsNullOrWhiteSpace(comment)) errors.Add(comment);
+            return new QueryResult
+            {
+                Elapsed = elapsed,
+                Status = code == 0 ? TestResultStatus.Success : TestResultStatus.LogicError,
+                Addresses = addresses.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                Error = string.Join("\r\n    ", errors)
+            };
+        }
+
+        private static async Task<QueryResult> DohDnsTest(string baseUrl, string domain,
+            int timeout, bool ipv6, CancellationToken token)
+        {
+            int queryType = ipv6 ? 28 : 1;
+            string url = baseUrl;
+            if (!url.StartsWith("http", StringComparison.OrdinalIgnoreCase)) url = "https://" + url;
+            if (!url.Contains("/resolve") && !url.Contains("/dns-query")) url = url.TrimEnd('/') + "/resolve";
+            url += (url.Contains("?") ? "&" : "?") + $"name={Uri.EscapeDataString(domain)}&type={queryType}";
+
             try
             {
-                // 关键：将外部的 cts.Token 与超时的 timeoutCts 合并
-                using (var timeoutCts = new CancellationTokenSource(timeout))
-                using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token, timeoutCts.Token))
+                using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
-                    sw.Start();
-                    // 这里传入 linkedCts.Token，点击停止时会立刻触发 TaskCanceledException
-                    string result = await HttpHelper.SendAsync(fullUrl, linkedCts.Token);
+                    deadline.CancelAfter(timeout);
+                    var sw = Stopwatch.StartNew();
+                    string json = await HttpHelper.SendAsync(url, deadline.Token);
                     sw.Stop();
+                    deadline.Token.ThrowIfCancellationRequested();
+                    if (string.IsNullOrWhiteSpace(json))
+                        return new QueryResult { Error = "DoH 服务器返回空响应" };
+                    if (!json.TrimStart().StartsWith("{", StringComparison.Ordinal))
+                        return new QueryResult { Error = json };
 
-                    // 如果等待期间停止，即使拿到了结果也不要了
-                    if (token.IsCancellationRequested) return (-1, TestResultStatus.NetworkError);
+                    var response = new JavaScriptSerializer().Deserialize<DohResponse>(json);
+                    if (response == null || (response.Status == null && response.Answer == null))
+                        return new QueryResult { Error = "无效的 DoH 响应: " + json };
 
-                    if (string.IsNullOrEmpty(result) || sw.ElapsedMilliseconds >= timeout - 10)
-                        return (-1, TestResultStatus.NetworkError);
-
-                    if (result.IndexOf("\"Answer\":", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        result.IndexOf("\"answer\":", StringComparison.OrdinalIgnoreCase) >= 0)
+                    var addresses = new List<string>();
+                    var family = ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork;
+                    foreach (var record in response.Answer ?? Array.Empty<DohRecord>())
                     {
-                        return (sw.ElapsedMilliseconds, TestResultStatus.Success);
+                        if (record?.Type == queryType && IPAddress.TryParse(record.Data, out var ip) &&
+                            ip.AddressFamily == family)
+                            addresses.Add(ip.ToString());
                     }
-                    return (sw.ElapsedMilliseconds, TestResultStatus.LogicError);
+                    var result = CreateResult(sw.ElapsedMilliseconds, response.Status ?? 0,
+                        addresses, response.TC, response.Comment);
+                    if (response.Answer == null) result.Status = TestResultStatus.LogicError;
+                    return result;
                 }
             }
             catch (OperationCanceledException)
             {
-                // 这是点击停止或超时会触发的异常
-                return (-1, TestResultStatus.NetworkError);
+                return new QueryResult { Error = $"查询超时（{timeout} ms）" };
             }
-            catch
+            catch (Exception ex)
             {
-                return (-1, TestResultStatus.NetworkError);
+                return new QueryResult { Error = ex.GetBaseException().Message };
             }
         }
 
@@ -466,11 +514,9 @@ namespace NetInfoCheckerX
         }
 
         //循环测试方法
-        private async Task StartTestLoop(int index, string server, bool isDoh, string tld,
+        private async Task StartTestLoop(RichTextBox targetRtb, string server, bool isDoh, string tld,
             IPAddress bindAddress, int timeout, CancellationToken token)
         {
-            RichTextBox targetRtb = (RichTextBox)this.Controls.Find("richServer" + index, true)[0];
-            //Random rnd = new Random();
 
             while (!token.IsCancellationRequested)
             {
@@ -478,34 +524,51 @@ namespace NetInfoCheckerX
                 string fullDomain = $"{GenerateRandomString(globalRnd.Next(4, 32), globalRnd)}.{tld}";
                 Console.WriteLine(fullDomain);
 
-                long elapsed;
-                TestResultStatus status;
-
-                if (isDoh)
+                QueryResult a;
+                QueryResult aaaa;
+                string serverInfo = isDoh ? $"DoH 服务器: {server}" : $"DNS 服务器: {server}";
+                try
                 {
-                    (elapsed, status) = await DohDnsTest(server, fullDomain, timeout, token);
+                    IPAddress endpoint = isDoh ? null : await ResolveServerAsync(server, bindAddress);
+                    if (token.IsCancellationRequested) break;
+                    if (endpoint != null && !IPAddress.TryParse(server, out _))
+                        serverInfo += $" ({endpoint})";
+
+                    Task<QueryResult> QueryAsync(bool ipv6)
+                    {
+                        if (isDoh) return DohDnsTest(server, fullDomain, timeout, ipv6, token);
+                        return Task.Run(() => UdpDnsTest(endpoint, fullDomain, bindAddress, timeout, ipv6, token));
+                    }
+
+                    var results = await Task.WhenAll(QueryAsync(false), QueryAsync(true));
+                    a = results[0];
+                    aaaa = results[1];
                 }
-                else
+                catch (Exception ex)
                 {
-                    (elapsed, status) = await UdpDnsTest(server, fullDomain, bindAddress, timeout, token);
+                    a = aaaa = new QueryResult { Error = ex.GetBaseException().Message };
                 }
 
-                //如果已经停止了，直接退出循环，不再更新 UI
                 if (token.IsCancellationRequested) break;
 
-                string textToShow = (status == TestResultStatus.NetworkError) ? "失败" : elapsed.ToString();
-                AppendResult(targetRtb, textToShow, elapsed, status);
+                // 保持测速栏的 A 查询计时口径，悬停时同时展示同一轮的 AAAA 结果。
+                string textToShow = a.Status == TestResultStatus.NetworkError ? "失败" : a.Elapsed.ToString();
+                string tooltip = $"{serverInfo}\r\n最新查询: {fullDomain}\r\n{a.Describe(false)}\r\n{aaaa.Describe(true)}";
+                AppendResult(targetRtb, textToShow, a.Elapsed, a.Status, tooltip, token);
 
                 try { await Task.Delay(1000, token); } catch { break; }
             }
         }
 
         // 输出颜色文本到对应文本框
-        private void AppendResult(RichTextBox rtb, string text, long ms, TestResultStatus status)
+        private void AppendResult(RichTextBox rtb, string text, long ms, TestResultStatus status,
+            string tooltip, CancellationToken token)
         {
             if (rtb.IsDisposed) return;
             rtb.Invoke(new Action(() =>
             {
+                if (token.IsCancellationRequested) return;
+                toolTip1.SetToolTip(rtb, tooltip);
                 rtb.SelectionStart = rtb.TextLength;
                 rtb.SelectionLength = 0;
 
