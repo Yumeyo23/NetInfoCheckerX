@@ -39,6 +39,7 @@ namespace NetInfoCheckerX
         public FindIPs()
         {
             InitializeComponent();
+            dataGridView1.DpiChangedAfterParent += (s, args) => ApplyRowHeightMode();
             dataGridView1.AllowUserToAddRows = false;
             ConfigureResultGrid();
         }
@@ -125,9 +126,7 @@ namespace NetInfoCheckerX
 
         private void ApplyRowHeightMode()
         {
-            int rowHeight = _compactRows
-                ? Math.Max(23, dataGridView1.Font.Height + 6)
-                : Math.Max(40, dataGridView1.Font.Height * 2 + 8);
+            int rowHeight = DpiHelper.GetGridRowHeight(dataGridView1, _compactRows);
             DataGridViewTriState wrapMode = _compactRows
                 ? DataGridViewTriState.False : DataGridViewTriState.True;
 
