@@ -3134,12 +3134,9 @@ namespace NetInfoCheckerX
                     if (dpiScale <= 0F || float.IsNaN(dpiScale) || float.IsInfinity(dpiScale))
                         dpiScale = 1F;
 
-                    // 窗体尺寸按 96 DPI 逻辑像素设置，由 WinForms 根据当前屏幕 DPI 缩放。
-                    int maxClientWidth = Math.Max(1, (int)(workingArea.Width * 0.9F / dpiScale));
-                    int maxClientHeight = Math.Max(1, (int)(workingArea.Height * 0.9F / dpiScale));
-                    double imageScale = Math.Min(1D, Math.Min(
-                        (double)maxClientWidth / image.Width,
-                        (double)maxClientHeight / image.Height));
+                    double imageScale = Math.Min(dpiScale, Math.Min(
+                        workingArea.Width * 0.9 / image.Width,
+                        workingArea.Height * 0.9 / image.Height));
 
                     preview.Text = title;
                     preview.StartPosition = FormStartPosition.CenterParent;
@@ -3148,8 +3145,7 @@ namespace NetInfoCheckerX
                     preview.MinimizeBox = false;
                     preview.MaximizeBox = false;
                     preview.FormBorderStyle = FormBorderStyle.SizableToolWindow;
-                    preview.AutoScaleDimensions = new SizeF(96F, 96F);
-                    preview.AutoScaleMode = AutoScaleMode.Dpi;
+                    preview.AutoScaleMode = AutoScaleMode.None;
                     preview.ClientSize = new Size(
                         Math.Max(1, (int)Math.Round(image.Width * imageScale)),
                         Math.Max(1, (int)Math.Round(image.Height * imageScale)));
