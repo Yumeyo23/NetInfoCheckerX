@@ -160,7 +160,9 @@ namespace NetInfoCheckerX
             this.MouseDown += MyMouseDown;
             pictureBox1.MouseDown += MyMouseDown;
             ApplyServerTheme();
-            PopulateBindAddresses();
+            var read = ServerWindowControls.ReadSettings("UdpGameServer");
+            ServerWindowControls.RestorePort(read, "Port", txtPort);
+            PopulateBindAddresses(read("BindIP", ""));
             comboServer.DropDownStyle = ComboBoxStyle.DropDown;
             lblStatus.Multiline = true;
             lblStatus.WordWrap = true;
@@ -212,6 +214,11 @@ namespace NetInfoCheckerX
                 PopulateBindAddresses(comboServer.Text);
         }
 
+        internal void StartListening()
+        {
+            if (!_running) btnStart.PerformClick();
+        }
+
         private async void btnStart_Click(object sender, EventArgs e)
         {
             if (_running) StopServer();
@@ -256,7 +263,6 @@ namespace NetInfoCheckerX
                     return;
                 }
                 selectedAddress = detected;
-                SelectBindAddress(detected);
             }
             Socket[] sockets = null;
             try
@@ -304,19 +310,6 @@ namespace NetInfoCheckerX
                 lblStatus.Text = "服务启动失败";
                 MessageBox.Show("服务启动失败：\r\n" + ex.Message, "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
-        }
-
-        private void SelectBindAddress(IPAddress address)
-        {
-            foreach (BindItem item in comboServer.Items)
-            {
-                if (item.Address != null && item.Address.Equals(address))
-                {
-                    comboServer.SelectedItem = item;
-                    return;
-                }
-            }
-            comboServer.Text = address.ToString();
         }
 
         private static Socket[] CreateBoundSockets(IPAddress address, int port)
@@ -697,6 +690,11 @@ namespace NetInfoCheckerX
 
         private void UDPGameTestServer_FormClosing(object sender, FormClosingEventArgs e)
         {
+            ServerWindowControls.SaveSettings("UdpGameServer", new Dictionary<string, string>
+            {
+                { "Port", txtPort.Text.Trim() },
+                { "BindIP", (comboServer.SelectedItem as BindItem)?.Address?.ToString() ?? ExtractBindValue(comboServer.Text) }
+            });
             if (_statusTimer != null) _statusTimer.Stop();
             StopServer();
         }
