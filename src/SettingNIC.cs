@@ -115,6 +115,8 @@ namespace NetInfoCheckerX
             public bool AutoConfigEnabled { get; set; }
         }
 
+        internal NetworkInterface InitialNic { get; set; }
+
         public SettingNIC()
         {
             var existingForm = Application.OpenForms.OfType<SettingNIC>()
@@ -217,7 +219,7 @@ namespace NetInfoCheckerX
             _ = ApplyNICThemeAsync();
 
             LoadSystemProxySettings();
-            RefreshNICList();
+            RefreshNICList(initialNic: InitialNic);
         }
 
         private void SettingNIC_Activated(object sender, EventArgs e)
@@ -534,7 +536,7 @@ namespace NetInfoCheckerX
             txtSystemProxyExceptions.Enabled = enabled;
         }
 
-        private void RefreshNICList(bool preserveSelection = true)
+        private void RefreshNICList(bool preserveSelection = true, NetworkInterface initialNic = null)
         {
             string lastSelectedId = preserveSelection && comboNIC.SelectedItem is NetworkInterface lastNic
                 ? lastNic.Id
@@ -558,6 +560,23 @@ namespace NetInfoCheckerX
 
             if (comboNIC.Items.Count > 0)
             {
+                if (initialNic != null)
+                {
+                    // 主窗口只决定初始选中项，不参与网卡列表的筛选。
+                    var match = nics.FirstOrDefault(n => string.Equals(n.Id, initialNic.Id, StringComparison.OrdinalIgnoreCase))
+                        ?? nics.FirstOrDefault(n => string.Equals(n.Name, initialNic.Name, StringComparison.OrdinalIgnoreCase));
+                    if (match == null)
+                    {
+                        // 两个窗口都显示 Description，同型号网卡描述重复时不据此猜测。
+                        var matches = nics.Where(n => string.Equals(n.Description, initialNic.Description,
+                            StringComparison.OrdinalIgnoreCase)).Take(2).ToList();
+                        if (matches.Count == 1)
+                            match = matches[0];
+                    }
+                    comboNIC.SelectedItem = match ?? nics[0];
+                    return;
+                }
+
                 bool found = false;
 
                 if (!preserveSelection)
@@ -1730,7 +1749,7 @@ namespace NetInfoCheckerX
 
         private void btnSave_Click(object sender, EventArgs e)
         {
-            using (var dialog = new NicSettingsRecordDialog(true, GetNicSettingRecordNames(), DeleteNicSettingsRecord))
+            using (var dialog = new NicSettingsRecordDialog(true, GetNicSettingRecordNames(), DeleteNicSettingsRecord, GetNicRecordPreview))
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK)
                     return;
@@ -1757,11 +1776,54 @@ namespace NetInfoCheckerX
 
         private void btnRead_Click(object sender, EventArgs e)
         {
-            using (var dialog = new NicSettingsRecordDialog(false, GetNicSettingRecordNames(), DeleteNicSettingsRecord))
+            using (var dialog = new NicSettingsRecordDialog(false, GetNicSettingRecordNames(), DeleteNicSettingsRecord, GetNicRecordPreview))
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dialog.RecordName))
                     LoadNicSettings(GetNicSettingsSection(dialog.RecordName));
             }
+        }
+
+        private string GetNicRecordPreview(string recordName)
+        {
+            string section = GetNicSettingsSection(recordName);
+            var read = IniFileHelper.ReadSnapshot(IniPath, 4096);
+            string Value(string key)
+            {
+                string value = read(section, key, "未记录");
+                return string.IsNullOrWhiteSpace(value) ? "—" : value;
+            }
+            string State(string key, string yes = "开启", string no = "关闭")
+            {
+                string value = Value(key);
+                return value == "1" ? yes : value == "0" ? no : "未记录";
+            }
+
+            var preview = new StringBuilder();
+            preview.AppendLine($"【IPv4】  {State("DHCP", "自动获取 (DHCP)", "手动设置")}");
+            preview.AppendLine($"地址：{Value("IP")}");
+            preview.AppendLine($"掩码：{Value("Mask")}  CIDR：{Value("CIDRMask")}");
+            preview.AppendLine($"网关：{Value("Gateway")}");
+            preview.AppendLine($"DNS：{State("DNSAuto", "自动获取", "手动设置")}");
+            preview.AppendLine($"首选：{Value("DNS1")}");
+            preview.AppendLine($"备用：{Value("DNS2")}");
+            preview.AppendLine();
+            preview.AppendLine($"【IPv6】  {State("ChangeIPV6", State("IPV6State"), "不修改开关")}");
+            preview.AppendLine($"DHCPv6 地址：{State("DHCPv6")}    DNS：{State("DHCPv6DNS")}");
+            preview.AppendLine($"SLAAC 地址：{State("SLAAC")}    DNS：{State("SLAACDNS")}");
+            preview.AppendLine($"DNS：{State("IPv6DNSAuto", "自动获取", "手动设置")}");
+            preview.AppendLine($"首选：{Value("IPv6DNS1")}");
+            preview.AppendLine($"备用：{Value("IPv6DNS2")}");
+            preview.AppendLine();
+            preview.AppendLine("【网卡】");
+            preview.AppendLine($"跃点：{State("HopsChecked", Value("Hops"), "不修改")}");
+            preview.AppendLine($"MAC：{State("MACChecked", Value("MAC"), "不修改")}");
+            preview.AppendLine();
+            preview.AppendLine($"【系统代理】  {State("SystemProxyEnabled")}");
+            preview.AppendLine($"地址：{Value("SystemProxyAddress")}");
+            preview.AppendLine($"端口：{Value("SystemProxyPort")}");
+            preview.AppendLine($"绕过本地地址：{State("SystemProxyBypassLocal")}");
+            preview.Append($"例外：{Value("SystemProxyExceptions")}");
+            return preview.ToString();
         }
 
         private List<string> GetNicSettingRecordNames()
