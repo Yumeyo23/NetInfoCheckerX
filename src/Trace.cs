@@ -561,7 +561,8 @@ namespace NetInfoCheckerX
 
         private async void Trace_Load(object sender, EventArgs e)
         {
-            _outputFonts = new RichOutputFonts(richTextBox1, this, toolTip1);
+            _outputFonts = new RichOutputFonts(richTextBox1, this, toolTip1,
+                OutputSizeKey.TraceFontSize, OutputSizeKey.TraceHighDpiFontSize);
             // 1. 先做那些”秒开”的基础 UI 初始化
             comboLocalEnd.Items.Clear();
             comboLocalEnd.Items.Add("0.0.0.0 (Any)");
@@ -956,13 +957,15 @@ namespace NetInfoCheckerX
                 AppendColorText($">> [Trace+] 目标: {finalTargetIp} | {DateTime.Now:yyyy-MM-dd HH:mm:ss}\n", Color.Lime, false);
                 if (comboLocalEnd.Text.Contains("ICMP兼容模式"))
                 {
-                    AppendColorText($"   使用接口: {comboLocalEnd.Text} 跳数:{maxHops} 超时:{maxDelayMs}ms 协议:{selectedMethod}{portInfo} | NICX By Yumeyo\n\n", Color.LightSkyBlue, false);
+                    AppendColorText($"   使用接口: {comboLocalEnd.Text} 跳数:{maxHops} 超时:{maxDelayMs}ms 协议:{selectedMethod}{portInfo} | NICX By Yumeyo\n", Color.LightSkyBlue, false);
                 }
                 else
                 {
-                    AppendColorText($"   使用接口: {localExportIp} 跳数:{maxHops} 超时:{maxDelayMs}ms 协议:{selectedMethod}{portInfo} | NICX By Yumeyo\n\n", Color.LightSkyBlue, false);
+                    AppendColorText($"   使用接口: {localExportIp} 跳数:{maxHops} 超时:{maxDelayMs}ms 协议:{selectedMethod}{portInfo} | NICX By Yumeyo\n", Color.LightSkyBlue, false);
                 }
 
+                PrintSettingsNotice();
+                AppendColorText("\n", Color.White, false);
                 if (checkMTR.Checked)
                 {
                     if (compatibilityMode && selectedMethod == "ICMP")
@@ -1128,7 +1131,6 @@ namespace NetInfoCheckerX
                             if (reply.Status == IPStatus.Success || reply.Status == IPStatus.TtlExpired)
                             {
                                 string ipText = reply.Address.ToString();
-                                stat.ReplyAddress = reply.Address;
                                 stat.Received++;
                                 stat.RTTs.Add(stopwatch.Elapsed.TotalMilliseconds);
                                 if (!stat.IpAppearCount.ContainsKey(ipText)) stat.IpAppearCount[ipText] = 0;
@@ -1145,7 +1147,7 @@ namespace NetInfoCheckerX
                                         geo = GetLocalGeoInfo(ipText);
                                         stat.IpGeoCache.Set(ipText, geo);
                                     }
-                                    stat.GeoInfo = geo;
+                                    if (stat.ReplyAddress.ToString() == ipText) stat.GeoInfo = geo;
                                     if (string.IsNullOrEmpty(IanaReservedIP.Check(ipText)))
                                     {
                                         int capturedTtl = ttl;
@@ -1529,6 +1531,9 @@ namespace NetInfoCheckerX
                 if (kvp.Value.ReplyAddress?.ToString() == ip)
                 {
                     kvp.Value.GeoInfo = enriched;
+                }
+                if (kvp.Value.IpGeoCache.TryGetValue(ip, out _))
+                {
                     kvp.Value.IpGeoCache.Set(ip, enriched, expiresAt);
                 }
             }
@@ -3496,7 +3501,6 @@ namespace NetInfoCheckerX
                             if (hop.HasAnyResponse)
                             {
                                 var ip = hop.ReplyAddress;
-                                stat.ReplyAddress = ip;
                                 string ipStr = ip.ToString();
                                 // 统计IP出现次数
                                 if (!stat.IpAppearCount.ContainsKey(ipStr))
@@ -3510,7 +3514,7 @@ namespace NetInfoCheckerX
                                     if (hop.GeoInfo != null)
                                         stat.IpGeoCache.Set(ipStr, hop.GeoInfo);
                                 }
-                                stat.GeoInfo = stat.IpGeoCache.TryGetValue(ipStr, out string storedGeo) ? storedGeo : hop.GeoInfo;
+                                if (stat.ReplyAddress.Equals(ip)) stat.GeoInfo = stat.IpGeoCache.TryGetValue(ipStr, out string storedGeo) ? storedGeo : hop.GeoInfo;
                                 for (int i = 0; i < 4; i++)
                                     if (hop.RTTs[i] >= 0) { stat.Received++; stat.RTTs.Add(hop.RTTs[i]); }
                                 if (geoChecked && string.IsNullOrEmpty(IanaReservedIP.Check(ipStr)))
@@ -3625,7 +3629,6 @@ namespace NetInfoCheckerX
                                 if (attempt.Address != null)
                                 {
                                     string ipText = attempt.Address.ToString();
-                                    stat.ReplyAddress = attempt.Address;
                                     stat.Received++;
                                     stat.RTTs.Add(attempt.RoundTripTime);
                                     if (!stat.IpAppearCount.ContainsKey(ipText)) stat.IpAppearCount[ipText] = 0;
@@ -3643,7 +3646,7 @@ namespace NetInfoCheckerX
                                             geo = GetLocalGeoInfo(ipText);
                                             stat.IpGeoCache.Set(ipText, geo);
                                         }
-                                        stat.GeoInfo = geo;
+                                        if (stat.ReplyAddress.ToString() == ipText) stat.GeoInfo = geo;
                                         if (string.IsNullOrEmpty(IanaReservedIP.Check(ipText)))
                                         {
                                             int capturedTtl = ttl;
@@ -3744,12 +3747,18 @@ namespace NetInfoCheckerX
         private class MtrHopStats
         {
             public int TTL;
-            public IPAddress ReplyAddress;
+            public IPAddress ReplyAddress => AllIPs.FirstOrDefault();
             public string GeoInfo;
             public List<IPAddress> AllIPs = new List<IPAddress>();
             public readonly ExpiringGeoCache<string> IpGeoCache = new ExpiringGeoCache<string>();
             public Dictionary<string, int> FirstSeenRound = new Dictionary<string, int>();
             public Dictionary<string, int> IpAppearCount = new Dictionary<string, int>();
+
+            public string GetIpTag(string ip)
+            {
+                return $"({IpAppearCount[ip]}, r{FirstSeenRound[ip]})";
+            }
+
             public int Sent;
             public int Received;
             public List<double> RTTs = new List<double>();
@@ -3831,6 +3840,12 @@ namespace NetInfoCheckerX
             richTextBox1.ScrollToCaret();
         }
 
+        private void PrintSettingsNotice()
+        {
+            string notice = _outputFonts.SettingsNotice();
+            if (notice != null) AppendColorText(notice, Color.Yellow, true);
+        }
+
         private void DrawMtrTable(ConcurrentDictionary<int, MtrHopStats> stats, string targetIp, IPAddress localIp, int maxHops, int timeout, string protocol, int round, bool geoChecked, bool targetReached, int effectiveMaxHops)
         {
             if (this.IsDisposed || richTextBox1.IsDisposed) return;
@@ -3842,15 +3857,17 @@ namespace NetInfoCheckerX
 
             AppendColorText($">> [MTR] 第 {round} 轮 | 目标: {targetIp} | {DateTime.Now:yyyy-MM-dd HH:mm:ss}\n", Color.Lime, false);
             AppendColorText($"   使用接口: {localIp} 跳数:{maxHops} 超时:{timeout}ms 协议:{protocol} | NICX By Yumeyo\n", Color.LightSkyBlue, false);
+            PrintSettingsNotice();
             if (!string.IsNullOrEmpty(_mtrRuntimeNotice))
                 AppendColorText(_mtrRuntimeNotice + "\n", Color.Orange, false);
 
             bool isV6 = localIp.AddressFamily == AddressFamily.InterNetworkV6;
+            var sorted = stats.Where(kv => kv.Key <= effectiveMaxHops).OrderBy(kv => kv.Key);
             int ipWidth = isV6 ? 39 : 20;
             AppendColorText("\n   # " + "IP".PadRight(ipWidth) + " Loss%   Sent  Rcvd   Last   Avg   Best   Worst\n", Color.Cyan, false);
             //AppendColorText("──── ──────────────── ────── ──── ──── ───── ───── ───── ─────\n", Color.Gray, false);
 
-            var sorted = stats.Where(kv => kv.Key <= effectiveMaxHops).OrderBy(kv => kv.Key);
+
             foreach (var kvp in sorted)
             {
                 var s = kvp.Value;
@@ -3879,27 +3896,26 @@ namespace NetInfoCheckerX
 
                 AppendColorText("\n", Color.White, false);
 
-                if (geoChecked && s.GeoInfo != null)
+                string primaryIp = s.ReplyAddress?.ToString();
+                bool showTag = primaryIp != null && (s.AllIPs.Count > 1 || s.FirstSeenRound[primaryIp] > 1);
+                bool showGeo = geoChecked && !string.IsNullOrEmpty(s.GeoInfo);
+                if (showTag || showGeo)
                 {
-                    AppendColorText("             -> " + s.GeoInfo,
-                        Global.Yumeyo2, detail: true);
+                    if (showTag)
+                        AppendColorText("           " + s.GetIpTag(primaryIp), Color.Gray, false);
+                    if (showGeo)
+                        AppendColorText((showTag ? "  -> " : "             -> ") + s.GeoInfo, Global.Yumeyo2, detail: true);
                     AppendColorText("\n", Color.White, false);
                 }
 
-                // 同一跳的其他 IP（-> 箭头与主 IP 对齐）
-                var altIPs = s.AllIPs.Where(ip => !ip.Equals(s.ReplyAddress)).ToList();
+                // 同一跳的其他 IP 按首次发现顺序显示
+                var altIPs = s.AllIPs.Skip(1);
                 foreach (var altIp in altIPs)
                 {
                     string altIpStr = altIp.ToString();
-                    s.FirstSeenRound.TryGetValue(altIpStr, out int firstRnd);
-                    s.IpAppearCount.TryGetValue(altIpStr, out int appearCnt);
-                    string roundTag = "";
-                    if (appearCnt > 1 && firstRnd > 0)
-                        roundTag = $" ({firstRnd}/{appearCnt})";
                     bool isTargetAlt = altIpStr == targetIp;
                     AppendColorText("      " + altIpStr.PadRight(ipWidth), isTargetAlt ? Color.LightGreen : Color.Yellow, false);
-                    if (roundTag.Length > 0)
-                        AppendColorText(roundTag, Color.Gray, false);
+                    AppendColorText(" " + s.GetIpTag(altIpStr), Color.Gray, false);
                     if (geoChecked && s.IpGeoCache.TryGetValue(altIpStr, out var altGeo))
                     {
                         AppendColorText(" -> " + altGeo, Global.Yumeyo2, detail: true);
