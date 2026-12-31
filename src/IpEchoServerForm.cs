@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -38,7 +38,6 @@ namespace NetInfoCheckerX
             CloudControl.UsedTimesCounter("IpEchoServer");
             MinimumSize = Size;
             ServerWindowControls.ApplyTheme(this, labelStatus);
-            ServerWindowControls.PopulateBindAddresses(comboServer);
             _refreshGeoProviders = CustomConfigurationUi.TrackGeoProviders(comboCNGEO, toolTip1);
             _refreshGeoProviders();
             LoadSettings();
@@ -48,6 +47,7 @@ namespace NetInfoCheckerX
         private void LoadSettings()
         {
             var read = ServerWindowControls.ReadSettings(SettingsSection);
+            ServerWindowControls.PopulateBindAddresses(comboServer, read("BindIP", ""));
             ServerWindowControls.RestorePort(read, "Port", txtPort);
             chkClientIp.Checked = ServerWindowControls.ReadSwitch(read, "ReturnIp", chkClientIp.Checked);
             chkClientPort.Checked = ServerWindowControls.ReadSwitch(read, "ReturnPort", chkClientPort.Checked);
@@ -77,6 +77,11 @@ namespace NetInfoCheckerX
             if (_server != null) return;
             _refreshGeoProviders?.Invoke();
             UpdateControls();
+        }
+
+        internal void StartListening()
+        {
+            if (_server == null) btnStart.PerformClick();
         }
 
         private async void btnStart_Click(object sender, EventArgs e)
@@ -284,6 +289,7 @@ namespace NetInfoCheckerX
             StopServer("服务已停止");
             ServerWindowControls.SaveSettings(SettingsSection, new Dictionary<string, string>
             {
+                { "BindIP", ServerWindowControls.ExtractBindValue(comboServer.Text) },
                 { "Port", txtPort.Text.Trim() },
                 { "ReturnIp", chkClientIp.Checked.ToString() },
                 { "ReturnPort", chkClientPort.Checked.ToString() },
