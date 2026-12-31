@@ -191,7 +191,9 @@ namespace NetInfoCheckerX
 
             try
             {
-                ServerWindowControls.PopulateBindAddresses(comboServer);
+                var read = ServerWindowControls.ReadSettings("LibreSpeedServer");
+                ServerWindowControls.RestorePort(read, "Port", txtPort);
+                ServerWindowControls.PopulateBindAddresses(comboServer, read("BindIP", ""));
                 CheckDlc();
                 lblStatus.Text = "初始化完成, 等待开服" + DlcSuffix;
             }
@@ -206,6 +208,11 @@ namespace NetInfoCheckerX
             _statusTimer = new System.Windows.Forms.Timer(components) { Interval = 1000 };
             _statusTimer.Tick += StatusTimer_Tick;
             _statusTimer.Start();
+        }
+
+        internal void StartListening()
+        {
+            if (!_isServerRunning) btnStart.PerformClick();
         }
 
         private async void btnStart_Click(object sender, EventArgs e)
@@ -256,6 +263,11 @@ namespace NetInfoCheckerX
 
         private void LibreSpeed_FormClosing(object sender, FormClosingEventArgs e)
         {
+            ServerWindowControls.SaveSettings("LibreSpeedServer", new Dictionary<string, string>
+            {
+                { "Port", txtPort.Text.Trim() },
+                { "BindIP", ServerWindowControls.ExtractBindValue(comboServer.Text) }
+            });
             if (_statusTimer != null) _statusTimer.Stop();
             if (_isServerRunning)
             {
