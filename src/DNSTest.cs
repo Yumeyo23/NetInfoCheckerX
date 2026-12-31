@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -119,6 +120,7 @@ namespace NetInfoCheckerX
             public string Server;          // null = 系统DNS, IP地址 = UDP DNS, URL = DoH
             public ComboBox ServerCombo;   // 非 null 时，在测试开始时读取用户选择的 DNS
             public Label ResultLabel;
+            public Label TimeLabel;
             public bool IsDoh;
         }
 
@@ -129,21 +131,43 @@ namespace NetInfoCheckerX
             InitializeComponent();
             GuideWindows.Bind(this, lnkGuide);
             InitDnsRows();
+            Layout += AlignTimeLabels;
+            PerformLayout();
+        }
+
+        private void AlignTimeLabels(object sender, LayoutEventArgs e)
+        {
+            AlignTimeLabel(lblSysTime, lblSystem, lblSys1);
+            AlignTimeLabel(lbl223DOHTime, label6, lbl223DOH1);
+            AlignTimeLabel(lbl119DOHTime, label3, lbl119DOH1);
+            AlignTimeLabel(lblWrongTime, lblWrong, lblWrong1);
+            foreach (var row in _rows)
+            {
+                if (row.ServerCombo != null)
+                    AlignTimeLabel(row.TimeLabel, row.ServerCombo, row.ResultLabel);
+            }
+        }
+
+        private static void AlignTimeLabel(Label time, Control server, Label result)
+        {
+            // ComboBox 的实际高度由系统字体和 DPI 决定。
+            int top = server.Top + (server.Height - result.Height) / 2;
+            time.SetBounds(time.Left, top, result.Left - time.Left, result.Height);
         }
 
         private void InitDnsRows()
         {
             _rows = new DnsRow[]
             {
-                new DnsRow { Server = null,                              ResultLabel = lblSys1 },
-                new DnsRow { Server = "https://dns.alidns.com/resolve", ResultLabel = lbl223DOH1, IsDoh = true },
-                new DnsRow { Server = "https://doh.pub/resolve",        ResultLabel = lbl119DOH1, IsDoh = true },
-                new DnsRow { ServerCombo = comboBox1,                    ResultLabel = lbl2231 },
-                new DnsRow { ServerCombo = comboBox2,                    ResultLabel = lbl1191 },
-                new DnsRow { ServerCombo = comboBox3,                    ResultLabel = lbl1141 },
-                new DnsRow { ServerCombo = comboBox4,                    ResultLabel = lblGoogle1 },
-                new DnsRow { ServerCombo = comboBox5,                    ResultLabel = lblMS1 },
-                new DnsRow { Server = "1.14.5.14",                     ResultLabel = lblWrong1 },
+                new DnsRow { Server = null,                              ResultLabel = lblSys1, TimeLabel = lblSysTime },
+                new DnsRow { Server = "https://dns.alidns.com/resolve", ResultLabel = lbl223DOH1, TimeLabel = lbl223DOHTime, IsDoh = true },
+                new DnsRow { Server = "https://doh.pub/resolve",        ResultLabel = lbl119DOH1, TimeLabel = lbl119DOHTime, IsDoh = true },
+                new DnsRow { ServerCombo = comboBox1,                    ResultLabel = lbl2231, TimeLabel = lbl223Time },
+                new DnsRow { ServerCombo = comboBox2,                    ResultLabel = lbl1191, TimeLabel = lbl119Time },
+                new DnsRow { ServerCombo = comboBox3,                    ResultLabel = lbl1141, TimeLabel = lbl114Time },
+                new DnsRow { ServerCombo = comboBox4,                    ResultLabel = lblGoogle1, TimeLabel = lblGoogleTime },
+                new DnsRow { ServerCombo = comboBox5,                    ResultLabel = lblMS1, TimeLabel = lblMSTime },
+                new DnsRow { Server = "1.14.5.14",                     ResultLabel = lblWrong1, TimeLabel = lblWrongTime },
             };
 
             foreach (var row in _rows)
@@ -204,7 +228,7 @@ namespace NetInfoCheckerX
                 action();
         }
 
-        private static List<string> ChunkLines(List<string> items, int perLine)
+        internal static List<string> ChunkLines(List<string> items, int perLine)
         {
             var lines = new List<string>();
             for (int i = 0; i < items.Count; i += perLine)
@@ -450,7 +474,7 @@ namespace NetInfoCheckerX
                 .ToList();
         }
 
-        private static byte[] BuildDnsQuery(string domain, bool aaaa = false)
+        internal static byte[] BuildDnsQuery(string domain, bool aaaa = false)
         {
             var packet = new List<byte>();
             // Header: ID(2), Flags(2)=标准查询, QDCOUNT(2)=1, ANCOUNT/NSCOUNT/ARCOUNT = 0
@@ -473,7 +497,7 @@ namespace NetInfoCheckerX
             return packet.ToArray();
         }
 
-        private static List<string> ParseDnsARecords(byte[] response, int length)
+        internal static List<string> ParseDnsARecords(byte[] response, int length)
         {
             var ips = new List<string>();
             if (length < 12) return ips;
@@ -519,7 +543,7 @@ namespace NetInfoCheckerX
             return ips;
         }
 
-        private static List<string> ParseDnsAAAARecords(byte[] response, int length)
+        internal static List<string> ParseDnsAAAARecords(byte[] response, int length)
         {
             var ips = new List<string>();
             if (length < 12) return ips;
@@ -590,12 +614,11 @@ namespace NetInfoCheckerX
             foreach (var l in titleLabels)
                 if (l != null) l.ForeColor = yumeyoColor;
 
-            Control[] resultLabels = {
-                lblSys1, lbl223DOH1, lbl119DOH1,
-                lbl2231, lbl1191, lbl1141, lblGoogle1, lblMS1, lblWrong1
-            };
-            foreach (var r in resultLabels)
-                if (r != null) r.ForeColor = contrastColor;
+            foreach (var row in _rows)
+            {
+                row.ResultLabel.ForeColor = contrastColor;
+                row.TimeLabel.ForeColor = contrastColor;
+            }
 
             ComboBox[] comboBoxes = {
                 combo1, comboBox1, comboBox2, comboBox3, comboBox4, comboBox5
@@ -673,7 +696,11 @@ namespace NetInfoCheckerX
             foreach (var row in _rows)
             {
                 Label target = row.ResultLabel;
-                SafeInvoke(target, () => SetResultLabel(target, "-"));
+                SafeInvoke(target, () =>
+                {
+                    SetResultLabel(target, "-");
+                    row.TimeLabel.Text = "-";
+                });
             }
         }
 
@@ -688,6 +715,21 @@ namespace NetInfoCheckerX
                         SetResultLabel(target, "-");
                 });
             }
+        }
+
+        private async Task RunTimedTestAsync(DnsRow row, string domain, CancellationToken token)
+        {
+            var timer = Stopwatch.StartNew();
+            if (row.Server == null)
+                await PerformSystemDnsTest(domain, row.ResultLabel, token);
+            else if (row.IsDoh)
+                await PerformDohDnsTest(row.Server, domain, row.ResultLabel, token);
+            else
+                await PerformDnsTest(row.Server, domain, row.ResultLabel, token);
+
+            timer.Stop();
+            if (!token.IsCancellationRequested && !row.TimeLabel.IsDisposed)
+                row.TimeLabel.Text = timer.ElapsedMilliseconds == 0 ? "<1 ms" : $"{timer.ElapsedMilliseconds} ms";
         }
 
         private async Task RunStaggeredTests(CancellationToken token)
@@ -705,6 +747,7 @@ namespace NetInfoCheckerX
             {
                 Server = row.ServerCombo == null ? row.Server : row.ServerCombo.Text.Trim(),
                 ResultLabel = row.ResultLabel,
+                TimeLabel = row.TimeLabel,
                 IsDoh = row.IsDoh
             }).ToArray();
 
@@ -720,12 +763,7 @@ namespace NetInfoCheckerX
                     Label targetLabel = row.ResultLabel;
                     SafeInvoke(targetLabel, () => SetResultLabel(targetLabel, QueryingText));
 
-                    if (row.Server == null)
-                        tasks.Add(PerformSystemDnsTest(domain, targetLabel, token));
-                    else if (row.IsDoh)
-                        tasks.Add(PerformDohDnsTest(row.Server, domain, targetLabel, token));
-                    else
-                        tasks.Add(PerformDnsTest(row.Server, domain, targetLabel, token));
+                    tasks.Add(RunTimedTestAsync(row, domain, token));
 
                     await Task.Delay(100, token);
                 }
