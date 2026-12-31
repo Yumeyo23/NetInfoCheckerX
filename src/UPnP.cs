@@ -1371,6 +1371,8 @@ namespace NetInfoCheckerX
             this.MouseDown += MyMouseDown;
             pictureBox1.MouseDown += MyMouseDown;
             ApplyUPnPTheme();
+            DpiHelper.ApplyGridRowHeight(dataGridView1);
+            dataGridView1.DpiChangedAfterParent += (s, args) => DpiHelper.ApplyGridRowHeight(dataGridView1);
             InitIpLists();
             ApplyAutoRefreshSetting();
             comboTime.SelectedIndex = 2;
