@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Text;
@@ -26,8 +26,6 @@ namespace NetInfoCheckerX
             CloudControl.UsedTimesCounter("StunServer");
             MinimumSize = Size;
             ServerWindowControls.ApplyTheme(this, labelStatus);
-            ServerWindowControls.PopulateBindAddresses(comboPrimary, allowAll: false);
-            ServerWindowControls.PopulateBindAddresses(comboAlternate, allowAll: false, disabledText: DisabledEndpoint);
             LoadSettings();
             UpdateControls();
         }
@@ -35,6 +33,9 @@ namespace NetInfoCheckerX
         private void LoadSettings()
         {
             var read = ServerWindowControls.ReadSettings(SettingsSection);
+            ServerWindowControls.PopulateBindAddresses(comboPrimary, read("PrimaryBindIP", ""), allowAll: false);
+            ServerWindowControls.PopulateBindAddresses(comboAlternate, read("AlternateBindIP", ""),
+                allowAll: false, disabledText: DisabledEndpoint);
             chkUdp.Checked = ServerWindowControls.ReadSwitch(read, "Udp", true);
             chkTcp.Checked = ServerWindowControls.ReadSwitch(read, "Tcp", false);
             chkTls.Checked = ServerWindowControls.ReadSwitch(read, "Tls", false);
@@ -92,6 +93,11 @@ namespace NetInfoCheckerX
             if (address.AddressFamily != local.AddressFamily)
                 throw new ArgumentException("通告 IP 与对应的监听 IP 必须使用相同地址族。");
             return address;
+        }
+
+        internal void StartListening()
+        {
+            if (_server == null) btnStart.PerformClick();
         }
 
         private void btnStart_Click(object sender, EventArgs e)
@@ -207,6 +213,8 @@ namespace NetInfoCheckerX
             StopServer("服务已停止。");
             ServerWindowControls.SaveSettings(SettingsSection, new Dictionary<string, string>
             {
+                { "PrimaryBindIP", ServerWindowControls.ExtractBindValue(comboPrimary.Text) },
+                { "AlternateBindIP", ServerWindowControls.ExtractBindValue(comboAlternate.Text) ?? "" },
                 { "Udp", chkUdp.Checked.ToString() },
                 { "Tcp", chkTcp.Checked.ToString() },
                 { "Tls", chkTls.Checked.ToString() },
