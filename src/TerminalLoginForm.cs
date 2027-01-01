@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -329,7 +329,6 @@ namespace NetInfoCheckerX
                 pending = session;
                 await Task.Run(() => session.ConnectAsync(120, 28));
                 if (pending != session) return;
-                string telnetPassword = site.Ssh ? null : password.Text;
                 var selected = sites.SelectedItem as HostProfile;
                 if (remember.Checked || (savedPassword && site.Matches(selected)))
                     UpdateSites(site, false);
@@ -340,7 +339,7 @@ namespace NetInfoCheckerX
                     selected.MonitorOnLogin = site.MonitorOnLogin;
                     UpdateSites(selected, false);
                 }
-                var window = new TerminalForm(session, site.ToString(), site.CommandProfile, site.Host, site.User, telnetPassword, site.MonitorOnLogin) { OpenSftp = site.SftpOnLogin };
+                var window = new TerminalForm(session, site.ToString(), site.CommandProfile, site.Host, site.Port, site.Ssh, site.User, password.Text, site.MonitorOnLogin) { OpenSftp = site.SftpOnLogin };
                 window.Show();
                 pending = null;
                 Close();
