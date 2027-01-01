@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -33,7 +33,13 @@ namespace NetInfoCheckerX
         internal void Attach(TerminalSession current)
         {
             if (session == current) return;
+            if (tasks.IsDisposed)
+            {
+                tasks = new SftpTasks();
+                tasks.Changed += TaskChanged;
+            }
             session = current;
+            if (operation != null) return; // The cancelled listing will restart in its finally block.
             InitialListing = RunAsync("正在读取目录…", null);
         }
 
@@ -167,7 +173,7 @@ namespace NetInfoCheckerX
             Report(message);
             IProgress<string> progress = new Progress<string>(s =>
             {
-                if (operation == source && session != null) Report(s);
+                if (operation == source && session == current) Report(s);
             });
             string result = null;
             string step = "连接", firstFailure = null, cwd = null;
@@ -250,7 +256,7 @@ namespace NetInfoCheckerX
                         }
                     }
                 }, token);
-                if (session == null || IsDisposed) return false;
+                if (session != current || IsDisposed) return false;
                 bool sameDirectory = folder == cwd;
                 folder = cwd;
                 address.Text = folder;
@@ -261,7 +267,7 @@ namespace NetInfoCheckerX
             }
             catch (Exception ex)
             {
-                if (session == null || IsDisposed) return false;
+                if (session != current || IsDisposed) return false;
                 string detail = ex.Message;
                 if (detail.IndexOf("Host key", StringComparison.OrdinalIgnoreCase) >= 0)
                     detail = "主机指纹验证失败，已拒绝连接。";
@@ -280,7 +286,11 @@ namespace NetInfoCheckerX
             {
                 operation = null;
                 source.Dispose();
-                if (session == null || IsDisposed) DisposeClient();
+                if (session != current || IsDisposed)
+                {
+                    DisposeClient();
+                    if (session != null && !IsDisposed) InitialListing = RunAsync("正在读取目录…", null);
+                }
                 else
                 {
                     Report(result);
