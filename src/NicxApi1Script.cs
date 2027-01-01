@@ -65,7 +65,7 @@ namespace NetInfoCheckerX
             IList<ApiProvider> ipcn,
             IList<ApiProvider> ipcnyx,
             IList<ApiProvider> ipgfw,
-            IDictionary<string, string> toolTips)
+            IDictionary<string, string> toolTips, bool testing = false)
         {
             string assemblyPath = typeof(Api1).Assembly.Location;
             string baseDirectory = string.IsNullOrWhiteSpace(assemblyPath)
@@ -108,6 +108,8 @@ namespace NetInfoCheckerX
                     target.Add(new ApiProvider
                     {
                         ID = definition.ID,
+                        IPv4Name = ipv4?.Name,
+                        IPv6Name = ipv6?.Name,
                         Name = definition.ID.ToString(CultureInfo.InvariantCulture),
                         GetIP4 = ipv4 == null ? null : new Func<CancellationToken, Task<string>>(
                             token => ExecuteAsync(ipv4, token)),
@@ -127,6 +129,7 @@ namespace NetInfoCheckerX
             }
             catch (Exception ex)
             {
+                if (testing) throw;
                 TryWriteError(path, ex);
                 return false;
             }
@@ -135,7 +138,7 @@ namespace NetInfoCheckerX
         internal static bool TryLoadGeo(
             IList<GeoProvider> geoCN,
             IList<GeoProvider> geoGFW,
-            IDictionary<string, string> toolTips)
+            IDictionary<string, string> toolTips, bool testing = false)
         {
             string assemblyPath = typeof(Api2).Assembly.Location;
             string baseDirectory = string.IsNullOrWhiteSpace(assemblyPath)
@@ -162,7 +165,7 @@ namespace NetInfoCheckerX
                     if (!catalog.GeoEndpoints.TryGetValue(definition.GeoReference, out endpoint))
                         throw new FormatException("找不到 geo 方法: " + definition.GeoReference);
 
-                    if (UsesOnlyUnavailableTransports(endpoint)) continue;
+                    if (!testing && UsesOnlyUnavailableTransports(endpoint)) continue;
 
                     IList<GeoProvider> target;
                     switch (definition.Group.ToUpperInvariant())
@@ -177,6 +180,7 @@ namespace NetInfoCheckerX
                     target.Add(new GeoProvider
                     {
                         ID = definition.ID,
+                        EndpointName = definition.GeoReference,
                         Name = definition.ID.ToString(CultureInfo.InvariantCulture),
                         IsLocalDatabase = false,
                         GetGeoTask = (ip, token) => ExecuteGeoAsync(endpoint, ip, token)
@@ -193,6 +197,7 @@ namespace NetInfoCheckerX
             }
             catch (Exception ex)
             {
+                if (testing) throw;
                 TryWriteGeoError(path, ex);
                 return false;
             }
@@ -757,7 +762,11 @@ namespace NetInfoCheckerX
                 if (request != null)
                 {
                     if (request.Condition == null || ToBool(Evaluate(request.Condition, variables)))
-                        variables[request.Variable] = await ExecuteRequestAsync(request, variables, token);
+                    {
+                        string response = await ExecuteRequestAsync(request, variables, token);
+                        ApiProbe.Current?.Response(response);
+                        variables[request.Variable] = response;
+                    }
                     continue;
                 }
                 var let = statement as LetStatement;
@@ -810,8 +819,12 @@ namespace NetInfoCheckerX
                 if (request != null)
                 {
                     if (request.Condition == null || ToBool(Evaluate(request.Condition, variables)))
-                        variables[request.Variable] = await ExecuteRequestAsync(
+                    {
+                        string response = await ExecuteRequestAsync(
                             request, variables, token, bindIP, systemDefaultIPv4);
+                        ApiProbe.Current?.Response(response);
+                        variables[request.Variable] = response;
+                    }
                     continue;
                 }
 
@@ -884,7 +897,9 @@ namespace NetInfoCheckerX
                 forceIPv6 = false;
             }
             int timeoutMs = GetIntProperty(request, "timeoutMs", variables, 0);
-            int attempts = Math.Max(1, GetIntProperty(request, "attempts", variables, 1));
+            // 测试按整个脚本重试，避免单个请求的内部重试与外层叠加。
+            int attempts = ApiProbe.Current != null ? 1 : Math.Max(1, GetIntProperty(request, "attempts", variables, 1));
+            ApiProbe.Current?.Request(url);
 
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (KeyValuePair<string, Expression> pair in request.Headers)
@@ -927,7 +942,10 @@ namespace NetInfoCheckerX
                     }
                     var extension = PrivateExtension.Current;
                     if (extension == null || !extension.SupportsTransport(transport))
+                    {
+                        if (ApiProbe.Current != null) ApiProbe.Current.MissingTransport = true;
                         return ScriptRequestTransport.Error("当前未安装支持此 request transport 的扩展：" + transport);
+                    }
                     string queryIP = GetStringProperty(request, "queryIP", variables, true);
                     try
                     {
@@ -1060,7 +1078,9 @@ namespace NetInfoCheckerX
                     return TextHelper.UniversalValidateIP(ToText(args[0]));
                 case "GetJson":
                     RequireArgs(name, args, 2);
-                    return TextHelper.ExtractJsonValue(ToText(args[0]), ToText(args[1]));
+                    string jsonValue = TextHelper.ExtractJsonValue(ToText(args[0]), ToText(args[1]));
+                    ApiProbe.Current?.Field(ToText(args[1]), jsonValue);
+                    return jsonValue;
                 case "GetKeysJson":
                     if (args.Count < 2) throw new FormatException(name + " 至少需要 2 个参数");
                     var keys = new string[args.Count - 1];
@@ -1281,6 +1301,7 @@ namespace NetInfoCheckerX
 
         private static string GetGeoCache(string key)
         {
+            if (ApiProbe.Current != null) return string.Empty;
             lock (GeoCacheLock)
             {
                 CachedGeoValue value;
@@ -1296,6 +1317,7 @@ namespace NetInfoCheckerX
 
         private static void SetGeoCache(string key, string value, int minutes)
         {
+            if (ApiProbe.Current != null) return;
             lock (GeoCacheLock)
                 GeoCache[key] = new CachedGeoValue
                 {
@@ -1306,6 +1328,7 @@ namespace NetInfoCheckerX
 
         private static void WriteDebugText(string text, string name, string place)
         {
+            if (ApiProbe.Current != null) return;
             if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(place))
             {
                 try
