@@ -602,19 +602,37 @@ namespace NetInfoCheckerX
             return true;
         }
 
+        // 仅格式化提示文字，保留供脚本解析的原始响应和 IP 内部的点。
+        internal static string FormatApiMessage(string message)
+        {
+            string text = message?.Trim();
+            if (string.IsNullOrEmpty(text) || text == "返回空" || text == "返回空。")
+                return "API返回空。";
+            return text;
+        }
+
         // 多出口允许 IP 后附加空白分隔的位置、运营商等信息。校验原文后再做隐私遮罩。
         internal static bool TryReadMultiIP(string raw, out string display)
         {
-            if (string.IsNullOrWhiteSpace(raw) || raw.Trim() == "返回空。")
-            {
-                display = "API返回空";
-                return false;
-            }
-            display = raw;
-            string text = raw.TrimStart();
+            string text = raw?.TrimStart() ?? string.Empty;
             int end = 0;
             while (end < text.Length && !char.IsWhiteSpace(text[end])) end++;
-            return end <= 45 && TryParseApiIP(text.Substring(0, end), out _);
+            if (end > 0 && end <= 45)
+            {
+                string ip = text.Substring(0, end);
+                // 仅为验证前三段临时补零，显示时保留星号，不将它当作可查询的地址。
+                bool masked = ip.EndsWith(".*", StringComparison.Ordinal);
+                string candidate = masked ? ip.Substring(0, ip.Length - 1) + "0" : ip;
+                if (TryParseApiIP(candidate, out IPAddress address) &&
+                    (!masked || address.AddressFamily == AddressFamily.InterNetwork))
+                {
+                    display = raw;
+                    return true;
+                }
+            }
+
+            display = FormatApiMessage(raw);
+            return false;
         }
 
         /// <summary>
