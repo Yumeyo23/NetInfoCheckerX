@@ -587,6 +587,36 @@ namespace NetInfoCheckerX
             }
         }
 
+        // API 的 IP 字段只接受裸地址，拒绝 TryParse 兼容的整数、缩写 IPv4 和带端口的地址。
+        internal static bool TryParseApiIP(string value, out IPAddress address)
+        {
+            address = null;
+            if (string.IsNullOrEmpty(value) || value.Length > 45) return false;
+            foreach (char c in value)
+                if (c != '.' && c != ':' && !Uri.IsHexDigit(c)) return false;
+
+            if (!IPAddress.TryParse(value, out IPAddress parsed)) return false;
+            if (parsed.AddressFamily == AddressFamily.InterNetwork && parsed.ToString() != value)
+                return false;
+            address = parsed;
+            return true;
+        }
+
+        // 多出口允许 IP 后附加空白分隔的位置、运营商等信息。校验原文后再做隐私遮罩。
+        internal static bool TryReadMultiIP(string raw, out string display)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || raw.Trim() == "返回空。")
+            {
+                display = "API返回空";
+                return false;
+            }
+            display = raw;
+            string text = raw.TrimStart();
+            int end = 0;
+            while (end < text.Length && !char.IsWhiteSpace(text[end])) end++;
+            return end <= 45 && TryParseApiIP(text.Substring(0, end), out _);
+        }
+
         /// <summary>
         /// 同时接受 IPv4 与 IPv6 的验证方法，返回规范化后的地址文本。
         /// </summary>
