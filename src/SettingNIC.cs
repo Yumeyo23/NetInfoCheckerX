@@ -914,13 +914,14 @@ namespace NetInfoCheckerX
 
             bool dnsAuto = IsIPv6DnsAuto(nic.Id, interfaceIndex, out string[] manualDns);
             checkIPv6DNS.Checked = dnsAuto;
-            IEnumerable<string> dns = dnsAuto
-                ? props.DnsAddresses.Where(d => d.AddressFamily == AddressFamily.InterNetworkV6).Select(d => d.ToString())
-                : manualDns.Where(d => System.Net.IPAddress.TryParse(d, out System.Net.IPAddress parsed) &&
-                    parsed.AddressFamily == AddressFamily.InterNetworkV6);
-            string[] addresses = dns.Take(2).ToArray();
-            txtV6DNS1.Text = addresses.Length > 0 ? addresses[0] : "::";
-            txtV6DNS2.Text = addresses.Length > 1 ? addresses[1] : "::";
+            string[] addresses = manualDns.Where(d => System.Net.IPAddress.TryParse(d, out System.Net.IPAddress parsed) &&
+                parsed.AddressFamily == AddressFamily.InterNetworkV6).Take(2).ToArray();
+            if (dnsAuto || addresses.Length == 0)
+                addresses = props.DnsAddresses.Where(d => d.AddressFamily == AddressFamily.InterNetworkV6)
+                    .Take(2).Select(d => d.ToString()).ToArray();
+            // 仅在读取系统配置时省略作用域，手动输入和配置记录中的索引原样保留。
+            txtV6DNS1.Text = addresses.Length > 0 ? addresses[0].Split('%')[0] : "::";
+            txtV6DNS2.Text = addresses.Length > 1 ? addresses[1].Split('%')[0] : "::";
             _loadedIPv6DnsAuto = checkIPv6DNS.Checked;
             _loadedIPv6Dns1 = txtV6DNS1.Text;
             _loadedIPv6Dns2 = txtV6DNS2.Text;
@@ -1326,6 +1327,15 @@ namespace NetInfoCheckerX
 
         private static bool IsAddress(string text, AddressFamily addressFamily, bool allowUnspecified)
         {
+            int scope = text?.IndexOf('%') ?? -1;
+            if (scope >= 0)
+            {
+                if (addressFamily != AddressFamily.InterNetworkV6 ||
+                    !uint.TryParse(text.Substring(scope + 1), System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out _))
+                    return false;
+                text = text.Substring(0, scope);
+            }
             if (!System.Net.IPAddress.TryParse((text ?? string.Empty).Trim(), out System.Net.IPAddress address) ||
                 address.AddressFamily != addressFamily)
             {
