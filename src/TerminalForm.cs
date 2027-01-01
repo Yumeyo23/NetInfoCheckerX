@@ -277,7 +277,7 @@ namespace NetInfoCheckerX
             {
                 Title = "保存终端输出",
                 Filter = "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*",
-                FileName = (isTelnet ? "Telnet-" : "SSH-") + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt"
+                FileName = "NICX_" + (isTelnet ? "Telnet_" : "SSH_") + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".txt"
             })
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
