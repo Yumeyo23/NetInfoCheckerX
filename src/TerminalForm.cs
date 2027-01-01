@@ -1,6 +1,7 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -23,7 +24,9 @@ namespace NetInfoCheckerX
         private TerminalSession session;
         private bool online => session != null;
         internal bool OpenSftp { get; set; } = true;
-        private bool isTelnet;
+        private bool isTelnet, disconnected;
+        private string connectionHost, connectionUser, connectionPassword;
+        private int connectionPort;
         private string telnetUser, telnetPassword, prompt = "";
 
         public TerminalForm()
@@ -33,6 +36,7 @@ namespace NetInfoCheckerX
             screen = new TerminalScreen(historyScroll) { Dock = DockStyle.Fill };
             terminalPanel.Controls.Add(screen);
             screen.Input += Send;
+            screen.LocalShortcut = HandleShortcut;
             screen.Resize += ScreenResized;
             terminalPanel.BackColor = metrics.BackColor = ThemeColorSettings.DarkSection;
             TerminalTheme.Apply(this);
@@ -98,6 +102,7 @@ namespace NetInfoCheckerX
 
         private void TerminalClosed(object sender, FormClosedEventArgs e)
         {
+            connectionPassword = null;
             ReleasePending();
             End(null);
             if (e.CloseReason == CloseReason.UserClosing &&
@@ -109,12 +114,15 @@ namespace NetInfoCheckerX
             }
         }
 
-        internal TerminalForm(TerminalSession active, string title, string profile, string host, string user,
+        internal TerminalForm(TerminalSession active, string title, string profile, string host, int port, bool ssh, string user,
             string password, bool monitorOnLogin) : this()
         {
             monitor.Checked = monitorOnLogin;
             session = active;
-            bool ssh = password == null;
+            connectionHost = host;
+            connectionPort = port;
+            connectionUser = user;
+            connectionPassword = password;
             sessionTitle = title;
             Text = sessionTitle + TerminalTheme.TitleSuffix;
             commandProfile = profile;
@@ -123,12 +131,6 @@ namespace NetInfoCheckerX
             hints.SetToolTip(machine, Text);
             FitMetrics();
             isTelnet = !ssh;
-            if (!ssh)
-            {
-                telnetUser = user;
-                telnetPassword = password;
-                SetUnavailable("Telnet 无独立监控通道");
-            }
         }
 
         private void PrintFontNotice()
@@ -142,24 +144,45 @@ namespace NetInfoCheckerX
             ReloadCommands();
             PrintFontNotice();
             if (temporary) await ConnectTemporaryAsync();
-            var current = session;
-            if (current == null) return;
-            if (!isTelnet && filesToggle.Checked) fileBrowser.Attach(current);
+            if (session != null) await RunSessionAsync(session);
+        }
+
+        private async Task RunSessionAsync(TerminalSession current)
+        {
+            Text = sessionTitle + TerminalTheme.TitleSuffix;
+            EnableCommands();
+            filesToggle.Enabled = !isTelnet;
+            if (isTelnet)
+            {
+                telnetUser = connectionUser;
+                telnetPassword = connectionPassword;
+                SetUnavailable("Telnet 无独立监控通道");
+            }
+            else
+            {
+                fileBrowser.ReconnectEditors(current);
+                if (filesToggle.Checked) fileBrowser.Attach(current);
+            }
             try
             {
                 current.Resize(screen.Columns, screen.Rows);
                 screen.Focus();
                 if (!string.IsNullOrEmpty(telnetUser) || !string.IsNullOrEmpty(telnetPassword)) loginTimeout.Start();
                 ToggleMonitoring();
-                await Task.Run(() => current.ReadAsync(data => Invoke(new Action(() =>
+                var reader = Task.Run(() => current.ReadAsync(data => Invoke(new Action(() =>
                 {
                     if (session != current) return;
                     screen.Feed(data);
                     if (loginTimeout.Enabled) HandlePrompt(data);
                 }))));
-                if (session == current) End("远端已断开");
+                // A broken SSH transport may leave ShellStream.Read blocked until disposal.
+                await Task.WhenAny(reader, current.Failure);
+                if (reader.IsCompleted) await reader;
+                else _ = reader.ContinueWith(t => System.Diagnostics.Debug.WriteLine(t.Exception),
+                    TaskContinuationOptions.OnlyOnFaulted);
+                if (session == current) End(current.DisconnectReason ?? "Connection closed by remote host.");
             }
-            catch (Exception ex) { if (session == current) End(ex.GetBaseException().Message); }
+            catch (Exception ex) { if (session == current) End(current.DisconnectReason ?? ex.GetBaseException().Message); }
         }
 
         // Telnet has no standard login handshake. Only answer familiar, explicit prompts once.
@@ -206,9 +229,101 @@ namespace NetInfoCheckerX
                 catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
             });
             if (reason == null) return;
-            Text = sessionTitle + " ✧ " + reason + TerminalTheme.TitleSuffix;
             EnableCommands();
             SetUnavailable(reason);
+            ShowDisconnected(reason);
+        }
+
+        private void ShowDisconnected(string reason)
+        {
+            disconnected = true;
+            Text = sessionTitle + " ✧ 连接已断开" + TerminalTheme.TitleSuffix;
+            screen.PrepareLocalOutput();
+            // Keep exception messages from being interpreted as remote VT commands.
+            string detail = new string(reason.Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim();
+            PrintLocal("\r\n\x1b[91m" + detail + "\x1b[0m\r\n" +
+                new string('-', Math.Min(48, screen.Columns - 1)) + "\r\n" +
+                "按 \x1b[96mEnter\x1b[0m 关闭终端\r\n" +
+                "按 \x1b[96mR\x1b[0m 重新连接\r\n" +
+                "按 \x1b[96mS\x1b[0m 保存终端输出到文件\r\n");
+            screen.Focus();
+        }
+
+        private bool HandleShortcut(Keys keyData)
+        {
+            if (disconnected)
+            {
+                switch (keyData)
+                {
+                    case Keys.Enter:
+                        Close();
+                        return true;
+                    case Keys.R:
+                    case Keys.Shift | Keys.R:
+                        Reconnect();
+                        return true;
+                    case Keys.S:
+                    case Keys.Shift | Keys.S:
+                        SaveOutput();
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private void SaveOutput()
+        {
+            using (var dialog = new SaveFileDialog
+            {
+                Title = "保存终端输出",
+                Filter = "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*",
+                FileName = (isTelnet ? "Telnet-" : "SSH-") + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt"
+            })
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try { File.WriteAllText(dialog.FileName, screen.OutputText(), Encoding.UTF8); }
+                catch (Exception ex) { MessageBox.Show(this, ex.Message, dialog.Title, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            }
+        }
+
+        private async Task<bool> ConnectEndpointAsync(string message)
+        {
+            string endpoint = "[" + connectionHost.ToLowerInvariant() + "]:" + connectionPort;
+            PrintLocal(message + " " + endpoint + " …\r\n");
+            bool declined = false;
+            var next = new TerminalSession(connectionHost, connectionPort, isTelnet ? null : connectionUser,
+                connectionPassword, key => (bool)Invoke(new Func<bool>(() =>
+                {
+                    declined = connecting == null || !HostKeyDialog.Verify(this, endpoint, key, temporary);
+                    return !declined;
+                })));
+            connecting = next;
+            int cols = screen.Columns, rows = screen.Rows;
+            try { await Task.Run(() => next.ConnectAsync(cols, rows)); }
+            catch (Exception) when (declined) { throw new OperationCanceledException(); }
+            if (connecting != next || IsDisposed) return false;
+            connecting = null;
+            session = next;
+            return true;
+        }
+
+        private async void Reconnect()
+        {
+            disconnected = false;
+            screen.ScrollToBottom();
+            try
+            {
+                if (!await ConnectEndpointAsync("正在重新连接")) return;
+            }
+            catch (Exception ex)
+            {
+                if (IsDisposed || Disposing) return;
+                ReleasePending();
+                ShowDisconnected(ex is OperationCanceledException ? "Reconnect cancelled." : ex.GetBaseException().Message);
+                return;
+            }
+            PrintLocal("\x1b[92m已重新连接\x1b[0m\r\n");
+            await RunSessionAsync(session);
         }
 
         private void Send(string data)
@@ -227,7 +342,7 @@ namespace NetInfoCheckerX
             var current = session;
             if (current == null) return;
             try { await current.SendAsync(data); }
-            catch (Exception ex) { if (session == current) End("发送失败 " + ex.Message); }
+            catch (Exception ex) { if (session == current) End(current.DisconnectReason ?? ex.GetBaseException().Message); }
         }
 
         private async void ToggleMonitoring()
